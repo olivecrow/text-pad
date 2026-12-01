@@ -21,6 +21,21 @@ export interface MarkdownRichBlock {
 const maxRichBlockCharacters = 128 * 1024;
 const listChunkLines = 16;
 
+function hasCrossLineEmphasis(token: { map: [number, number] | null; children: Array<{ type: string }> | null }): boolean {
+  if (!token.map || token.map[1] - token.map[0] <= 1 || !token.children) return false;
+  let formatDepth = 0;
+  for (const child of token.children) {
+    if (child.type === 'em_open' || child.type === 'strong_open' || child.type === 's_open') {
+      formatDepth += 1;
+    } else if (child.type === 'em_close' || child.type === 'strong_close' || child.type === 's_close') {
+      formatDepth = Math.max(0, formatDepth - 1);
+    } else if (formatDepth > 0 && (child.type === 'softbreak' || child.type === 'hardbreak')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseMarkdownRichBlocks(content: string, lineStarts: number[], environment: Record<string, unknown> = {},
   regions?: MarkdownRichBlock[], localLists?: MarkdownRichBlock[], alwaysParseRegions = false): MarkdownRichBlock[] {
   // 웹 주소의 스킴(:)도 자동 링크 해석 후보에 포함한다.
@@ -68,7 +83,7 @@ export function parseMarkdownRichBlocks(content: string, lineStarts: number[], e
     if (token.type !== 'inline' || !token.map) continue;
     if (!token.children?.some((child) => ['html_inline', 'image', 'link_open'].includes(child.type))
       && !/&(?:#\d+|#x[\da-f]+|[a-z][\da-z]+);/iu.test(token.content)
-      && !(token.map[1] - token.map[0] > 1 && token.children?.some((child) => ['em_open', 'strong_open', 's_open'].includes(child.type)))) continue;
+      && !hasCrossLineEmphasis(token)) continue;
     // 하위 항목만 잘라 다시 해석하면 들여쓰기를 코드 블록으로 오인한다.
     ranges.push(lists.length ? [...lists[0]] : [token.map[0], token.map[1]]);
   }
@@ -178,6 +193,13 @@ export function renderMarkdownRichText(source: string, environment: Record<strin
         element.setAttribute('data-rich-offsets', offsets.join(','));
         if (mapped.trailingWhitespaceSpans?.has(spanIndex)) element.classList.add('rich-trailing-whitespace');
         if (mapped.blockBoundarySpans?.has(spanIndex)) element.classList.add('rich-block-boundary');
+        const checkbox = mapped.checkboxSpans?.get(spanIndex);
+        if (checkbox) {
+          element.classList.add('hl-checkbox');
+          if (checkbox.checked) element.classList.add('hl-checkbox-checked');
+          element.setAttribute('data-rich-checkbox-start', String(checkbox.start));
+          element.setAttribute('data-rich-checkbox-end', String(checkbox.end));
+        }
       }
     }
     for (const name of ['width', 'height', 'colspan', 'rowspan']) {

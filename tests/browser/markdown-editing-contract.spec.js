@@ -2,10 +2,21 @@ import { expect, test } from '@playwright/test';
 
 /** @param {import('@playwright/test').Page} page @param {string} text @param {number} offset */
 async function clickText(page, text, offset) {
-  const point = await page.locator('[data-rich-offsets]').evaluateAll((elements, args) => {
-    const el = elements.find(el => el.textContent === args.text);
-    if (!el?.firstChild) throw new Error(`Missing mapped text: ${args.text}`);
-    const r = document.createRange(); r.setStart(el.firstChild, args.offset); r.collapse(true);
+  const point = await page.evaluate((args) => {
+    const rich = [...document.querySelectorAll('[data-rich-offsets]')].find(el => el.textContent === args.text);
+    const node = rich?.firstChild ?? (() => {
+      for (const content of document.querySelectorAll('.backdrop-line .line-content')) {
+        const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+        let current = walker.nextNode();
+        while (current) {
+          if (current.textContent === args.text && !current.parentElement?.closest('.hl-syntax-hidden')) return current;
+          current = walker.nextNode();
+        }
+      }
+      return null;
+    })();
+    if (!node) throw new Error(`Missing mapped text: ${args.text}`);
+    const r = document.createRange(); r.setStart(node, args.offset); r.collapse(true);
     const b = r.getBoundingClientRect(); return { x: b.x, y: b.y + b.height / 2 };
   }, { text, offset });
   await page.mouse.click(point.x, point.y);
@@ -92,7 +103,7 @@ test('a Korean composition across formatting boundaries is one reversible edit',
 test('visible line breaks can be deleted without changing surrounding formatting', async ({ page }) => {
   await page.goto('/');
   const editor = page.getByTestId('editor-textarea');
-  for (const source of ['**first**\nsecond', '[first](https://example.com)\nsecond']) {
+  for (const source of ['**first**\nsecond', '**first\nsecond**', '[first](https://example.com)\nsecond']) {
     await editor.fill(source);
     await clickText(page, 'second', 0);
     await editor.press('Backspace');

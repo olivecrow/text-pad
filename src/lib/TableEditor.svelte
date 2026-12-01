@@ -2,6 +2,11 @@
   import { GripHorizontal, GripVertical, Minus, Plus } from '@lucide/svelte';
   import { flushSync, onDestroy } from 'svelte';
   import { getEditorInputMergeKey } from './editor-input';
+  import {
+    applyTextFormattingEdit,
+    getTextFormattingCommandFromEvent,
+    type InlineFormattingCommand
+  } from './text-formatting';
   import type { Snippet } from 'svelte';
   import {
     getTableColumnCount,
@@ -316,6 +321,51 @@
       return;
     }
     const target = event.currentTarget as HTMLTextAreaElement;
+    if (embedded && editable && !composingCell) {
+      const formatCommand = getTextFormattingCommandFromEvent(event);
+      const inlineMarkdownCommands: ReadonlySet<string> = new Set<InlineFormattingCommand>([
+        'bold',
+        'italic',
+        'underline',
+        'strikethrough',
+        'inline-code',
+        'link'
+      ]);
+      if (formatCommand && inlineMarkdownCommands.has(formatCommand)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const currentCellSelection = readCellSelection(target, rowIndex, columnIndex);
+        const edit = applyTextFormattingEdit(
+          target.value,
+          {
+            start: currentCellSelection.start,
+            end: currentCellSelection.end,
+            direction: currentCellSelection.direction
+          },
+          formatCommand,
+          { formatId: 'markdown' }
+        );
+        if (edit) {
+          target.value = edit.content;
+          target.setSelectionRange(
+            edit.selection.start,
+            edit.selection.end,
+            edit.selection.direction ?? 'forward'
+          );
+          ondocumentchange(updateTableCell(document, rowIndex, columnIndex, edit.content), {
+            mergeKey: null,
+            cell: {
+              row: rowIndex,
+              column: columnIndex,
+              start: edit.selection.start,
+              end: edit.selection.end,
+              direction: edit.selection.direction ?? 'forward'
+            }
+          });
+        }
+        return;
+      }
+    }
     if (oncellnavigation?.(event, readCellSelection(target, rowIndex, columnIndex), target)) return;
     if (embedded && onleave) {
       const before = event.ctrlKey && event.key === 'Home';

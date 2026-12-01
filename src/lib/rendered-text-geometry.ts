@@ -67,7 +67,8 @@ export function getNativeCaretTextOffsetAtPoint(
 
 export function createRenderedTextBoundaryIndex(
   root: HTMLElement,
-  maximum: number
+  maximum: number,
+  skipHiddenSyntax = false
 ): RenderedTextBoundaryIndex {
   const entries: TextNodeEntry[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -77,7 +78,10 @@ export function createRenderedTextBoundaryIndex(
   while (node && consumed < maximum) {
     const length = Math.min(node.data.length, maximum - consumed);
     if (length > 0) {
-      entries.push({ node, start: consumed, end: consumed + length });
+      const hidden = skipHiddenSyntax && Boolean(node.parentElement?.closest('.hl-syntax-hidden'));
+      if (!hidden) {
+        entries.push({ node, start: consumed, end: consumed + length });
+      }
       consumed += length;
     }
     node = walker.nextNode() as Text | null;
@@ -88,21 +92,39 @@ export function createRenderedTextBoundaryIndex(
       if (entries.length === 0) return null;
       const target = clampOffset(offset, Math.min(maximum, consumed));
       let low = 0;
-      let high = entries.length - 1;
+      let high = entries.length;
 
       while (low < high) {
         const middle = Math.floor((low + high) / 2);
-        if (target > (entries[middle]?.end ?? 0)
-          || (preferNextTextNode && target === entries[middle]?.end)) low = middle + 1;
+        if ((entries[middle]?.end ?? 0) <= target) low = middle + 1;
         else high = middle;
       }
 
-      const entry = entries[low];
-      if (!entry) return null;
-      return {
-        node: entry.node,
-        offset: clampOffset(target - entry.start, entry.node.data.length)
-      };
+      const next = entries[low] ?? null;
+      if (next && target > next.start) {
+        return {
+          node: next.node,
+          offset: clampOffset(target - next.start, next.node.data.length)
+        };
+      }
+
+      const previous = entries[low - 1] ?? null;
+      if (next && next.start === target && (preferNextTextNode || !previous || previous.end < target)) {
+        return { node: next.node, offset: 0 };
+      }
+      if (previous && previous.end === target) {
+        return { node: previous.node, offset: previous.node.data.length };
+      }
+      if (preferNextTextNode && next) {
+        return { node: next.node, offset: 0 };
+      }
+      if (previous) {
+        return { node: previous.node, offset: previous.node.data.length };
+      }
+      if (next) {
+        return { node: next.node, offset: 0 };
+      }
+      return null;
     }
   };
 }

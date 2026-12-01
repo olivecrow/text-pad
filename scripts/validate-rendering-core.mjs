@@ -240,6 +240,7 @@ try {
   assert.deepEqual(xmlMixedRows.map(row => flattenTokens(row.tokens)), ['<root>', '<p>Hello <b>world</b>!</p>', '<end/>', '</root>']);
   const listMarkers = await server.ssrLoadModule('/src/lib/list-markers.ts');
   const checkboxMarkers = await server.ssrLoadModule('/src/lib/checkbox-markers.ts');
+  const textFormatting = await server.ssrLoadModule('/src/lib/text-formatting.ts');
   const textChanges = await server.ssrLoadModule('/src/lib/text-change.ts');
   const editorInput = await server.ssrLoadModule('/src/lib/editor-input.ts');
   const editorCommands = await server.ssrLoadModule('/src/lib/editor-command-pipeline.ts');
@@ -513,6 +514,25 @@ try {
     assert.equal(source.slice(blocks[0].start, blocks[0].end), quote);
     const multiline = `**first${newline}second**`;
     assert.equal(markdownRich.parseMarkdownRichBlocks(multiline, getSlowLineStarts(multiline))[0].source, multiline);
+    const singleLineBoldInMultilineCheckbox = `[] first${newline}[] aaa**bold**bbb`;
+    assert.equal(
+      markdownRich.parseMarkdownRichBlocks(
+        singleLineBoldInMultilineCheckbox,
+        getSlowLineStarts(singleLineBoldInMultilineCheckbox)
+      ).length,
+      0
+    );
+    const richCheckboxSource = `[] <u>under</u>${newline}[V] [link](https://example.com)`;
+    const richCheckboxMapped = renderMappedMarkdown(richCheckboxSource, {});
+    const richCheckboxEntries = [...(richCheckboxMapped.checkboxSpans?.values() ?? [])];
+    assert.equal(richCheckboxEntries.length, 2);
+    assert.deepEqual(richCheckboxEntries.map(entry => ({
+      text: richCheckboxSource.slice(entry.start, entry.end),
+      checked: entry.checked
+    })), [
+      { text: '[]', checked: false },
+      { text: '[V]', checked: true }
+    ]);
   }
   for (const source of ['```md\n> literal **text**\n```', '    > literal', '\\> literal']) {
     assert.equal(markdownRich.parseMarkdownRichBlocks(source, getSlowLineStarts(source)).length, 0, source);
@@ -969,6 +989,371 @@ try {
   const unorderedMarkerEdit = listMarkers.getListMarkerBackspaceEdit('• body', 2);
   assert.deepEqual(unorderedMarkerEdit, { text: 'body', caret: 0 });
   assert.equal(listMarkers.getListMarkerBackspaceEdit('1. body', 4), null);
+
+  // Ordered list sequence synchronization: marker creation/edit, indentation/outdentation, deletion, and merging.
+  {
+    const beforeRestart = '1. aaaaa\n2. bbbbb\n\n1.\n3. ccccc\n4. ddddd';
+    const afterRestart = '1. aaaaa\n2. bbbbb\n\n1. \n3. ccccc\n4. ddddd';
+    const restartChange = textChanges.getTextChange(beforeRestart, afterRestart);
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeRestart, afterRestart, { start: 22, end: 22 }, {
+        change: restartChange,
+        inputType: 'insertText'
+      }),
+      {
+        content: '1. aaaaa\n2. bbbbb\n\n1. \n2. ccccc\n3. ddddd',
+        selection: { start: 22, end: 22 }
+      }
+    );
+
+    const beforeCrlfRestart = beforeRestart.replaceAll('\n', '\r\n');
+    const afterCrlfRestart = afterRestart.replaceAll('\n', '\r\n');
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeCrlfRestart, afterCrlfRestart, { start: 25, end: 25 }, {
+        change: textChanges.getTextChange(beforeCrlfRestart, afterCrlfRestart),
+        inputType: 'insertText'
+      }),
+      {
+        content: '1. aaaaa\r\n2. bbbbb\r\n\r\n1. \r\n2. ccccc\r\n3. ddddd',
+        selection: { start: 25, end: 25 }
+      }
+    );
+
+    const beforeEditLabel = '1. aaaaa\n2. bbbbb\n\n3. ccccc\n4. ddddd\n1. separate\n2. separate';
+    const afterEditLabel = '1. aaaaa\n2. bbbbb\n\n1. ccccc\n4. ddddd\n1. separate\n2. separate';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeEditLabel, afterEditLabel, { start: 20, end: 20 }, {
+        change: textChanges.getTextChange(beforeEditLabel, afterEditLabel),
+        inputType: 'insertText'
+      }),
+      {
+        content: '1. aaaaa\n2. bbbbb\n\n1. ccccc\n2. ddddd\n1. separate\n2. separate',
+        selection: { start: 20, end: 20 }
+      }
+    );
+
+    const beforeNestedSkip = '1.\n    A. sub\n3. ccccc\n4. ddddd';
+    const afterNestedSkip = '1. \n    A. sub\n3. ccccc\n4. ddddd';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeNestedSkip, afterNestedSkip, { start: 3, end: 3 }, {
+        change: textChanges.getTextChange(beforeNestedSkip, afterNestedSkip),
+        inputType: 'insertText'
+      }),
+      {
+        content: '1. \n    A. sub\n2. ccccc\n3. ddddd',
+        selection: { start: 3, end: 3 }
+      }
+    );
+
+    const beforeRoman = 'I.\nIII. third\nIV. fourth';
+    const afterRoman = 'I. \nIII. third\nIV. fourth';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeRoman, afterRoman, { start: 3, end: 3 }, {
+        change: textChanges.getTextChange(beforeRoman, afterRoman),
+        inputType: 'insertText'
+      }),
+      {
+        content: 'I. \nII. third\nIII. fourth',
+        selection: { start: 3, end: 3 }
+      }
+    );
+
+    const beforeBodyOnly = '1. aaaaa\n3. ccccc';
+    const afterBodyOnly = '1. aaaaax\n3. ccccc';
+    assert.equal(
+      listMarkers.syncOrderedListsAfterEdit(beforeBodyOnly, afterBodyOnly, { start: 9, end: 9 }, {
+        change: textChanges.getTextChange(beforeBodyOnly, afterBodyOnly),
+        inputType: 'insertText'
+      }),
+      null
+    );
+    assert.equal(
+      listMarkers.syncOrderedListsAfterEdit(beforeRestart, afterRestart, { start: 22, end: 22 }, {
+        change: restartChange,
+        inputType: 'insertFromPaste'
+      }),
+      null
+    );
+    assert.equal(
+      listMarkers.syncOrderedListsAfterEdit(beforeRestart, afterRestart, { start: 22, end: 22 }, {
+        change: restartChange,
+        inputType: 'insertText',
+        isLineFencedCode: () => true
+      }),
+      null
+    );
+
+    const beforeMultiDelete = '1. aaaaa\n2. bbbbb\n3. ccccc\n4. ddddd\n5. eeeee';
+    const afterMultiDelete = '1. aaaaa\n4. ddddd\n5. eeeee';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeMultiDelete, afterMultiDelete, { start: 9, end: 9 }, {
+        change: textChanges.getTextChange(beforeMultiDelete, afterMultiDelete),
+        inputType: 'deleteContentBackward'
+      }),
+      {
+        content: '1. aaaaa\n2. ddddd\n3. eeeee',
+        selection: { start: 9, end: 9 }
+      }
+    );
+
+    const beforeTopDelete = '1. aaaaa\n2. bbbbb\n3. ccccc\n4. ddddd';
+    const afterTopDelete = '3. ccccc\n4. ddddd';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeTopDelete, afterTopDelete, { start: 0, end: 0 }, {
+        change: textChanges.getTextChange(beforeTopDelete, afterTopDelete),
+        inputType: 'deleteContentBackward'
+      }),
+      {
+        content: '1. ccccc\n2. ddddd',
+        selection: { start: 0, end: 0 }
+      }
+    );
+
+    const beforeMerge = '1. aaaaa\n2. bbbbb\n\n1. ccccc\n2. ddddd';
+    const afterMerge = '1. aaaaa\n2. bbbbb\n1. ccccc\n2. ddddd';
+    assert.deepEqual(
+      listMarkers.syncOrderedListsAfterEdit(beforeMerge, afterMerge, { start: 18, end: 18 }, {
+        change: textChanges.getTextChange(beforeMerge, afterMerge),
+        inputType: 'deleteContentForward'
+      }),
+      {
+        content: '1. aaaaa\n2. bbbbb\n3. ccccc\n4. ddddd',
+        selection: { start: 18, end: 18 }
+      }
+    );
+
+    const listSource = '1. aaaaa\n2. bbbbb\n3. ccccc\n4. ddddd';
+    const indentedSecond = listMarkers.indentRenderLines(listSource, { start: 17, end: 17 }, false, { indentUnit: '    ' });
+    assert.deepEqual(indentedSecond, {
+      content: '1. aaaaa\n    A. bbbbb\n2. ccccc\n3. ddddd',
+      selection: { start: 21, end: 21 }
+    });
+    const outdentedSecond = listMarkers.indentRenderLines(indentedSecond.content, indentedSecond.selection, true, { indentUnit: '    ' });
+    assert.deepEqual(outdentedSecond, {
+      content: listSource,
+      selection: { start: 17, end: 17 }
+    });
+
+    const indentedThird = listMarkers.indentRenderLines(indentedSecond.content, { start: 30, end: 30 }, false, { indentUnit: '    ' });
+    assert.deepEqual(indentedThird, {
+      content: '1. aaaaa\n    A. bbbbb\n    B. ccccc\n2. ddddd',
+      selection: { start: 34, end: 34 }
+    });
+
+    const indentedWithChildren = listMarkers.indentRenderLines(
+      '1. aaaaa\n    A. a1\n2. bbbbb\n    A. b1\n    B. b2\n3. ccccc',
+      { start: 27, end: 27 },
+      false,
+      { indentUnit: '    ' }
+    );
+    assert.equal(
+      indentedWithChildren?.content,
+      '1. aaaaa\n    A. a1\n    B. bbbbb\n    C. b1\n    D. b2\n2. ccccc'
+    );
+
+    const indentedFirst = listMarkers.indentRenderLines('1. a\n2. b\n3. c', { start: 4, end: 4 }, false, { indentUnit: '    ' });
+    assert.equal(indentedFirst?.content, '    A. a\n1. b\n2. c');
+    const outdentedFirst = listMarkers.indentRenderLines(indentedFirst.content, indentedFirst.selection, true, { indentUnit: '    ' });
+    assert.equal(outdentedFirst?.content, '1. a\n2. b\n3. c');
+
+    const indentedMulti = listMarkers.indentRenderLines(
+      '1. a\n2. b\n3. c\n4. d',
+      { start: 5, end: 14, direction: 'backward' },
+      false,
+      { indentUnit: '    ' }
+    );
+    assert.deepEqual(indentedMulti, {
+      content: '1. a\n    A. b\n    B. c\n2. d',
+      selection: { start: 5, end: 22, direction: 'backward' }
+    });
+
+    const outdentedMiddleChild = listMarkers.indentRenderLines(
+      '1. a\n    A. c1\n    B. c2\n    C. c3\n2. b',
+      { start: 24, end: 24 },
+      true,
+      { indentUnit: '    ' }
+    );
+    assert.equal(
+      outdentedMiddleChild?.content,
+      '1. a\n    A. c1\n2. c2\n    A. c3\n3. b'
+    );
+
+    assert.equal(
+      listMarkers.indentRenderLines('    A. solo', { start: 11, end: 11 }, true, { indentUnit: '    ' })?.content,
+      'I. solo'
+    );
+    assert.equal(
+      listMarkers.indentRenderLines('1. a\n2. b\n1. x\n2. y', { start: 9, end: 9 }, false, { indentUnit: '    ' })?.content,
+      '1. a\n    A. b\n1. x\n2. y'
+    );
+    assert.equal(
+      listMarkers.indentRenderLines('1. code', { start: 7, end: 7 }, false, {
+        indentUnit: '    ',
+        isLineFencedCode: () => true
+      })?.content,
+      '    1. code'
+    );
+
+    const alphaWithChild = 'G. before\nH. parent\n    A. child\nI. next';
+    const prevAlpha = listMarkers.findPreviousConnectedListMarker(
+      alphaWithChild,
+      alphaWithChild.indexOf('I. next'),
+      0,
+      { separator: 'dot' }
+    );
+    assert.equal(prevAlpha?.marker.label, 'H');
+  }
+
+  // Format-aware text formatting shortcuts (Markdown, XML, SRT, WebVTT, Plain, YAML, JSONC, INI, JSON).
+  {
+    const mkEvt = (overrides) => ({
+      key: '',
+      code: '',
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      ...overrides
+    });
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'b', code: 'KeyB' })), 'bold');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'i', code: 'KeyI' })), 'italic');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'u', code: 'KeyU' })), 'underline');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'X', code: 'KeyX', shiftKey: true })), 'strikethrough');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'e', code: 'KeyE' })), 'inline-code');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '`', code: 'Backquote' })), 'inline-code');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'k', code: 'KeyK' })), 'link');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '/', code: 'Slash' })), 'comment');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '1', code: 'Digit1' })), 'heading-1');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '0', code: 'Digit0' })), 'heading-clear');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'Q', code: 'KeyQ', shiftKey: true })), 'blockquote');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '>', code: 'Period', shiftKey: true })), 'blockquote');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '&', code: 'Digit7', shiftKey: true })), 'ordered-list');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '*', code: 'Digit8', shiftKey: true })), 'unordered-list');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: '(', code: 'Digit9', shiftKey: true })), 'checkbox-list');
+    assert.equal(textFormatting.getTextFormattingCommandFromEvent(mkEvt({ key: 'b', code: 'KeyB', altKey: true })), null);
+
+    const md = { formatId: 'markdown', commentSyntax: { block: [{ start: '<!--', end: '-->' }] } };
+    let state = { content: 'hello world', selection: { start: 0, end: 5, direction: 'backward' } };
+    state = textFormatting.applyTextFormattingEdit(state.content, state.selection, 'bold', md);
+    assert.deepEqual(state, { content: '**hello** world', selection: { start: 2, end: 7, direction: 'backward' } });
+    state = textFormatting.applyTextFormattingEdit(state.content, state.selection, 'italic', md);
+    assert.deepEqual(state, { content: '***hello*** world', selection: { start: 3, end: 8, direction: 'backward' } });
+    state = textFormatting.applyTextFormattingEdit(state.content, state.selection, 'bold', md);
+    assert.deepEqual(state, { content: '*hello* world', selection: { start: 1, end: 6, direction: 'backward' } });
+    state = textFormatting.applyTextFormattingEdit(state.content, state.selection, 'italic', md);
+    assert.deepEqual(state, { content: 'hello world', selection: { start: 0, end: 5, direction: 'backward' } });
+
+    // Peeling outer wrappers across mixed formats (strikethrough + bold + underline)
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('~~**hello**~~', { start: 4, end: 9 }, 'strikethrough', md),
+      { content: '**hello**', selection: { start: 2, end: 7 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('**<u>hello</u>**', { start: 5, end: 10 }, 'bold', md),
+      { content: '<u>hello</u>', selection: { start: 3, end: 8 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('hello ', { start: 0, end: 6 }, 'bold', md),
+      { content: '**hello** ', selection: { start: 2, end: 7 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('**one** two **three**', { start: 9, end: 9 }, 'bold', md),
+      { content: '**one** **two** **three**', selection: { start: 11, end: 11 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('**hello world**', { start: 5, end: 5 }, 'bold', md),
+      { content: 'hello world', selection: { start: 3, end: 3 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('first\n\nsecond', { start: 0, end: 13 }, 'bold', md),
+      { content: '**first**\n\n**second**', selection: { start: 0, end: 21 } }
+    );
+
+    // Inline code with embedded backticks
+    const nestedCode = textFormatting.applyTextFormattingEdit('a`b', { start: 0, end: 3 }, 'inline-code', md);
+    assert.deepEqual(nestedCode, { content: '``a`b``', selection: { start: 2, end: 5 } });
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit(nestedCode.content, nestedCode.selection, 'inline-code', md),
+      { content: 'a`b', selection: { start: 0, end: 3 } }
+    );
+
+    // Links (plain text vs URL vs empty)
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('docs', { start: 0, end: 4 }, 'link', md),
+      { content: '[docs](url)', selection: { start: 7, end: 10 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('https://example.com', { start: 0, end: 19 }, 'link', md),
+      { content: '[](https://example.com)', selection: { start: 1, end: 1 } }
+    );
+
+    // Headings, blockquote, lists, and block comments
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('Title', { start: 5, end: 5 }, 'heading-2', md),
+      { content: '## Title', selection: { start: 8, end: 8 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('## Title', { start: 8, end: 8 }, 'heading-2', md),
+      { content: 'Title', selection: { start: 5, end: 5 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('### Title', { start: 9, end: 9 }, 'heading-clear', md),
+      { content: 'Title', selection: { start: 5, end: 5 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('a\n\nb', { start: 0, end: 4 }, 'blockquote', md),
+      { content: '> a\n>\n> b', selection: { start: 0, end: 9 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('a\nb\n1. c\n2. d', { start: 0, end: 3 }, 'ordered-list', md),
+      { content: '1. a\n2. b\n3. c\n4. d', selection: { start: 0, end: 9 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('  hello', { start: 5, end: 5 }, 'comment', md),
+      { content: '  <!-- hello -->', selection: { start: 10, end: 10 } }
+    );
+    assert.deepEqual(
+      textFormatting.applyTextFormattingEdit('  <!-- hello -->', { start: 10, end: 10 }, 'comment', md),
+      { content: '  hello', selection: { start: 5, end: 5 } }
+    );
+    assert.equal(
+      textFormatting.applyTextFormattingEdit('hello', { start: 0, end: 5 }, 'bold', { ...md, isLineFencedCode: () => true }),
+      null
+    );
+
+    // Format-specific rules: XML, SRT, WebVTT, Plain, JSON, JSONC, YAML, INI
+    const xml = { formatId: 'xml', commentSyntax: { block: [{ start: '<!--', end: '-->' }] } };
+    assert.equal(textFormatting.applyTextFormattingEdit('val', { start: 0, end: 3 }, 'bold', xml)?.content, '<b>val</b>');
+    assert.equal(textFormatting.applyTextFormattingEdit('<strong>val</strong>', { start: 8, end: 11 }, 'bold', xml)?.content, 'val');
+    assert.equal(textFormatting.applyTextFormattingEdit('val', { start: 0, end: 3 }, 'inline-code', xml)?.content, '<code>val</code>');
+    assert.equal(textFormatting.applyTextFormattingEdit('val', { start: 0, end: 3 }, 'comment', xml)?.content, '<!-- val -->');
+
+    const srt = { formatId: 'srt' };
+    assert.equal(textFormatting.applyTextFormattingEdit('1\n00:00:00,000 --> 00:00:02,000\n대사', { start: 32, end: 34 }, 'bold', srt)?.content, '1\n00:00:00,000 --> 00:00:02,000\n<b>대사</b>');
+    assert.equal(textFormatting.applyTextFormattingEdit('1\n00:00:00,000 --> 00:00:02,000\n대사', { start: 2, end: 14 }, 'bold', srt), null);
+    assert.equal(textFormatting.applyTextFormattingEdit('line', { start: 0, end: 4 }, 'strikethrough', srt)?.content, '<s>line</s>');
+
+    const vtt = { formatId: 'webvtt' };
+    assert.equal(textFormatting.applyTextFormattingEdit('WEBVTT\n\nhello', { start: 8, end: 13 }, 'italic', vtt)?.content, 'WEBVTT\n\n<i>hello</i>');
+    assert.equal(textFormatting.applyTextFormattingEdit('WEBVTT\n\nhello', { start: 0, end: 6 }, 'italic', vtt), null);
+    assert.equal(textFormatting.applyTextFormattingEdit('hello', { start: 0, end: 5 }, 'strikethrough', vtt), null);
+
+    const plain = { formatId: 'plain' };
+    assert.equal(textFormatting.applyTextFormattingEdit('hello', { start: 0, end: 5 }, 'bold', plain), null);
+    assert.equal(textFormatting.applyTextFormattingEdit('code', { start: 0, end: 4 }, 'inline-code', plain)?.content, '`code`');
+    assert.equal(textFormatting.applyTextFormattingEdit('task', { start: 4, end: 4 }, 'checkbox-list', plain)?.content, '[] task');
+
+    assert.equal(textFormatting.applyTextFormattingEdit('{"a": 1}', { start: 1, end: 4 }, 'bold', { formatId: 'json' }), null);
+    assert.equal(textFormatting.applyTextFormattingEdit('{"a": 1}', { start: 1, end: 4 }, 'comment', { formatId: 'json' }), null);
+    assert.equal(
+      textFormatting.applyTextFormattingEdit('  "a": 1', { start: 4, end: 4 }, 'comment', { formatId: 'jsonc', commentSyntax: { line: [{ marker: '//' }] } })?.content,
+      '  // "a": 1'
+    );
+    assert.equal(
+      textFormatting.applyTextFormattingEdit('# key: val', { start: 5, end: 5 }, 'comment', { formatId: 'ini', commentSyntax: { line: [{ marker: ';' }, { marker: '#' }] } })?.content,
+      'key: val'
+    );
+  }
 
   assert.deepEqual(checkboxMarkers.getCheckboxMarkerAtStart('[] task'), {
     indent: '',

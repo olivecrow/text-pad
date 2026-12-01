@@ -1,4 +1,5 @@
 import MarkdownIt, { type Token } from 'markdown-it';
+import { getCheckboxMarkerAtStart } from './checkbox-markers';
 
 // 표시 문자열을 원문에서 재검색하지 않고 해석기가 소비한 범위를 기록한다.
 // 이 해석기는 편집 가능한 복합 블록에만 사용한다. 원문은 재직렬화하지 않는다.
@@ -185,6 +186,7 @@ export interface MappedMarkdown {
   texts: string[];
   trailingWhitespaceSpans?: ReadonlySet<number>;
   blockBoundarySpans?: ReadonlySet<number>;
+  checkboxSpans?: ReadonlyMap<number, { start: number; end: number; checked: boolean }>;
   codeRanges?: Array<{ start: number; end: number }>;
   inlineCodeRanges?: Position[];
   fencedCodeBoundaries?: ReadonlyMap<number, -1 | 1>;
@@ -208,6 +210,17 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
   const texts: string[] = [];
   const trailingWhitespaceSpans = new Set<number>();
   const blockBoundarySpans = new Set<number>();
+  const checkboxSpans = new Map<number, { start: number; end: number; checked: boolean }>();
+  const lineCheckboxes = new Map<number, { start: number; end: number; marker: string; checked: boolean }>();
+  if (!options.inline) {
+    lines.forEach((line, lineIndex) => {
+      const checkbox = getCheckboxMarkerAtStart(line);
+      if (!checkbox) return;
+      const start = starts[lineIndex] + checkbox.indent.length;
+      const end = start + checkbox.marker.length;
+      lineCheckboxes.set(start, { start, end, marker: checkbox.marker, checked: checkbox.checked });
+    });
+  }
   const codeRanges: Array<{ start: number; end: number }> = [];
   const inlineCodeRanges: Position[] = [];
   const fencedCodeBoundaries = new Map<number, -1 | 1>();
@@ -350,11 +363,28 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
     const pos = positions.get(token);
     if (!pos) { if (!token.content) return ''; throw new Error('Missing inline source position'); }
     const slice = inlineOffsets.slice(pos.start, pos.end + 1);
+    const inlineCode = inlineCodePositions.get(token);
+    if (!inlineCode && codeDepth === 0 && token.type === 'text' && slice.length === token.content.length + 1) {
+      const checkbox = lineCheckboxes.get(slice[0]);
+      if (checkbox && token.content.startsWith(checkbox.marker) && slice[checkbox.marker.length] === checkbox.end) {
+        const spanId = maps.length;
+        checkboxSpans.set(spanId, {
+          start: originalOffsets[checkbox.start],
+          end: originalOffsets[checkbox.end],
+          checked: checkbox.checked
+        });
+        const markerHtml = mapped(checkbox.marker, slice.slice(0, checkbox.marker.length + 1));
+        const rest = token.content.slice(checkbox.marker.length);
+        const restHtml = rest
+          ? mapped(rest, slice.slice(checkbox.marker.length), /^[ \t]|[ \t]{2}|[ \t]$/u.test(rest))
+          : '';
+        return markerHtml + restHtml;
+      }
+    }
     const boundaries = slice.length === token.content.length + 1 ? slice
       : [slice[0], ...Array(Math.max(0, token.content.length - 1)).fill(slice[0]), slice.at(-1)!];
     const preserveSpaces = /^[ \t]|[ \t]{2}|[ \t]$/u.test(token.content);
     const text = mapped(token.content, boundaries, preserveSpaces);
-    const inlineCode = inlineCodePositions.get(token);
     if (!inlineCode) return text;
 
     const start = inlineOffsets[inlineCode.start];
@@ -492,7 +522,7 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
       }
     }
   }
-  return { html, attribute, maps, texts, trailingWhitespaceSpans, blockBoundarySpans, codeRanges, inlineCodeRanges, fencedCodeBoundaries, hiddenHeadingMarkers,
+  return { html, attribute, maps, texts, trailingWhitespaceSpans, blockBoundarySpans, checkboxSpans, codeRanges, inlineCodeRanges, fencedCodeBoundaries, hiddenHeadingMarkers,
     disclosures: disclosures.map(range => ({ ...range,
       bodyStart: originalOffsets[range.bodyStart], end: originalOffsets[range.end] })) };
 }

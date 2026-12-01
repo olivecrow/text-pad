@@ -239,9 +239,9 @@ See [Unicode's word-boundary discussion](https://www.unicode.org/reports/tr29/tr
 
 - Long lists rendered in sections around the viewport keep continuous numbering. Caret movement and deletion across those sections use the same source boundaries as a single list.
 
-- Hide bold, italic, and strikethrough markers on ordinary lines while retaining their source offsets; clicking visible text edits at that position and supports Undo.
+- Hide bold, italic, strikethrough, inline-code, and hidden heading markers on ordinary lines with zero horizontal layout width while retaining their source text nodes so surrounding text sits flush with no gaps, and compute caret placement, click positions, and Undo from the visible characters.
 - Interpret `**bold *nested italic* end**`, `*italic **nested bold** end*`, `***both***`, and emphasis inside quotation marks. Keep intraword underscores, escaped asterisks, unmatched markers, and markers with adjacent inner whitespace literal. Emphasis markers inside inline or fenced code remain text.
-- Consecutive `>` lines form one quote area with a left border; a bare `>` separates internal paragraphs and `> >` creates a nested quote. Render emphasis, lists, tables, and code within the quote; use Markdown paragraph boundaries for lazy continuation lines and the end of the area. Edit quotes and multiline emphasis directly in render mode, preserving existing source newlines. Empty trailing quote lines and empty items in rich lists retain their own caret positions.
+- Consecutive `>` lines form one quote area with a left border; a bare `>` separates internal paragraphs and `> >` creates a nested quote. Render emphasis, lists, tables, and code within the quote; use Markdown paragraph boundaries for lazy continuation lines and the end of the area. Promote a multi-line paragraph to a rich block for emphasis only when an emphasis span actually crosses a line break; single-line emphasis inside a multi-line paragraph stays on ordinary lines. Edit quotes and multiline emphasis directly in render mode, preserving existing source newlines. Empty trailing quote lines and empty items in rich lists retain their own caret positions.
 - Render paragraphs containing HTML, images, links, or character references, and horizontal rules, as safe rich previews. Example: `<p align="center"><strong>Title</strong><br><sub>Description</sub></p>`.
 - Show each ordinary source newline as a visible line break in rich Markdown paragraphs, including paragraphs with email links or multiline emphasis. Editing on either side of a break uses the corresponding source position.
 - Preserve the displayed width and caret position of every space at the end of a rich Markdown paragraph, before a line break, and within consecutive spaces—including links, blockquotes, multiline emphasis, and inline HTML. For example, typing consecutive spaces after `user@example.com` or before a line break in `> First line` advances the caret on that line without snapping backward or jumping to the next line, so typing can continue after the spaces.
@@ -262,7 +262,7 @@ See [Unicode's word-boundary discussion](https://www.unicode.org/reports/tr29/tr
 
 ## Rendered line checkboxes
 
-- In plain-text and Markdown documents, start rendering an unchecked or checked checkbox when the first content after optional leading indentation is `[]` or `[V]` and the marker is immediately followed by a literal Space (U+0020). Do not reinterpret the same strings inside a fenced code block.
+- In plain-text and Markdown documents, start rendering an unchecked or checked checkbox when the first content after optional leading indentation is `[]` or `[V]` and the marker is immediately followed by a literal Space (U+0020). Consecutive checkbox lines retain ordinary-line checkbox rendering when single-line emphasis such as bold, italic, or strikethrough is applied, and line-start `[] ` and `[V] ` checkboxes inside rich blocks (such as underline `<u>`, links, or multiline emphasis) also keep checkbox rendering and click toggling. Do not reinterpret the same strings inside a fenced code block.
 - Treat bare `[]` and `[V]`, attached forms such as `[]body` and `[V]body`, and markers followed by a tab instead of a Space as ordinary source text. Only uppercase `V` is a checked marker; unsupported markers such as `[v]`, `[x]`, and `[ ]` also remain ordinary source text.
 - Keep the marker's real source text node, but draw the checkbox inside a fixed visual width. Although `[]` and `[V]` have different source lengths, their final checkbox width, following body start, and gap must be identical, and wrapping and caret geometry use that final visual layout.
 - Clicking a checkbox in render mode changes only that marker between `[]` and `[V]` and preserves the rest of the line exactly, including the required following Space. Do not intercept clicks or default text editing in source mode.
@@ -340,19 +340,46 @@ From depth 9 onward, repeat decimal and lowercase Latin markers as a pair while 
 
 Unordered markers remain separate from ordered markers and cycle by depth in this order: `- `, `* `, `+ `, `• `. Return to `- ` at depth 4.
 
-When tabs and spaces are mixed, calculate visual indentation using four-column tab stops. In both families, the target depth after the move takes precedence over the marker's previous style.
+When tabs and spaces are mixed, calculate visual indentation using four-column tab stops. For unordered markers, the target depth after the move takes precedence over the marker's previous symbol.
+
+When ordered list lines are indented or outdented with `Tab` or `Shift+Tab`, keep connected numbering synchronized with the moved lines:
+
+- If a connected preceding ordered sibling already exists at the target indentation depth, adopt its delimiter and numbering kind and continue with the next label. If no preceding sibling exists there but a connected following ordered sibling does, adopt that list's style starting from its initial label. Fall back to the depth-based style table above only when no connected ordered sibling exists at the target depth.
+- Also renumber connected following ordered items at both the vacated depth and the target depth. Continue from a preceding sibling when one exists; fill from the first vacated label when the leading item moved deeper; and restart from the child style's initial label when a moved item became a shallower parent above remaining child items. Do not overwrite a separate sub-sequence at the vacated depth that already explicitly restarted at its initial label (such as `1.`).
+- When multiple lines are selected and indented or outdented together, update every moved item and all connected following items as a single Undo action that restores source text, caret, and selection together. Lines inside fenced code blocks are indented as ordinary text without rewriting list markers.
+
+Example (`Tab` on `2. bbbbb`, then `Shift+Tab`):
+
+```text
+1. aaaaa
+2. bbbbb
+3. ccccc
+4. ddddd
+```
+
+Result after `Tab`:
+
+```text
+1. aaaaa
+    A. bbbbb
+2. ccccc
+3. ddddd
+```
+
+Pressing `Shift+Tab` on the same line restores `1. aaaaa`, `2. bbbbb`, `3. ccccc`, `4. ddddd`.
 
 ### Create the next item with Enter
 
 - Apply automatic continuation only when the selection is collapsed and the caret is after the complete list marker.
 - When the current line is an empty item containing only leading indentation and a list marker, with the caret at the line end, plain `Enter` does not insert a newline. A nested item moves to the nearest parent item's indentation, or loses one indentation level when no parent is found. A top-level item becomes an empty ordinary line by removing its marker and following whitespace.
 - When a parent marker exists, use its indentation, style, and following whitespace on the same line, with the caret after the marker. Use the next number for an ordered parent marker or the parent's symbol for an unordered marker, regardless of the child item's marker type. Skip deeper items and continuation lines. Stop at a blank line, an ordinary paragraph at the same or shallower depth, or a shallower item.
-- Repeated plain `Enter` on the empty item removes one level at a time on the same line. If no parent marker or safe next label exists, keep only the reduced indentation. Renumber consecutive following items at the removed marker's depth; restoring an earlier depth also renumbers following items within the existing automatic-sequence boundaries. `Shift+Enter` still creates a marker-free continuation line.
+- Repeated plain `Enter` on the empty item removes one level at a time on the same line. If no parent marker or safe next label exists, keep only the reduced indentation. Removing a top-level marker renumbers consecutive following items at that depth; restoring an earlier parent depth renumbers following items at the parent depth while restarting remaining consecutive child items under the new parent from their style's initial label. `Shift+Enter` still creates a marker-free continuation line.
 - Preserve the current indentation, delimiter, and first structural space or tab following the marker.
 - Increment decimal numbers, Latin letters, and Roman numerals to their next value.
-- Deleting a selected whole item line or entire marker, or removing a marker with Backspace at the body start, renumbers consecutive following items at the same depth and with the same delimiter to fill the gap. Undo restores the deletion and renumbering together.
+- In render mode, when an ordered list marker is newly completed or an existing marker's label, delimiter, or indentation is edited, automatically renumber the first contiguous connected following sequence of the same depth, delimiter, and numbering kind starting from the next label after the edited marker. For example, breaking a list and typing `1. ` directly above `3. ccccc` and `4. ddddd` immediately updates them to `2. ccccc` and `3. ddddd`. Do not rewrite source text for body-only edits, pasted text, lines inside fenced code blocks, active IME composition, multi-caret editing, or raw mode.
+- Deleting or cutting one or more selected ordered item lines or an entire marker, or removing a marker with Backspace at the body start, renumbers consecutive following items at the same depth and with the same delimiter to fill the gap. Deleting a separating blank line or ordinary paragraph that joins two ordered lists also renumbers the lower list to continue from the upper list. Undo restores the deletion and renumbering together.
 - For an unordered list, reuse the current symbol for the next item at the same depth.
-- A single-letter marker can be ambiguous between a Roman numeral and a Latin letter. First use the sequence of the immediately preceding line with the same indentation and delimiter; when there is no preceding clue, treat `I` and `i` as the start of a Roman sequence and other single letters as alphabetic.
+- A single-letter marker can be ambiguous between a Roman numeral and a Latin letter. First skip deeper child items and continuation lines to inspect the preceding connected sibling with the same indentation and delimiter; when there is no preceding clue, treat `I` and `i` as the start of a Roman sequence and other single letters as alphabetic.
 - If the next marker cannot be calculated safely, do not guess or rewrite source text; fall back to the default Enter behavior.
 - If body text exists after the caret, split the line and move that text after the new marker.
 - When continuous following ordered items use the same indentation depth and delimiter, increment each of their markers by one. Continue looking for the next item at the same depth across deeper child items and `Shift+Enter` continuation lines without changing those intervening lines.
@@ -417,7 +444,29 @@ Result after Enter:
 ```text
 1. before
 |
-3. after
+2. after
+```
+
+Typing a new `1. ` directly above a split list:
+
+```text
+1. aaaaa
+2. bbbbb
+
+1.|
+3. ccccc
+4. ddddd
+```
+
+Result after Space:
+
+```text
+1. aaaaa
+2. bbbbb
+
+1. |
+2. ccccc
+3. ddddd
 ```
 
 Restoring an earlier depth from a nested empty item:
@@ -551,6 +600,32 @@ The current arrow substitutions apply after the user types a standalone trigger 
 - Do not intercept the shortcut during IME composition or while focus is outside the editor, such as in a settings input.
 - Record the complete line or selection duplication as one independent Undo action. Undo and Redo restore the caret or selection from before and after the edit.
 
+## Formatting and comment shortcuts
+
+While the editor has focus, explicit formatting and comment shortcuts work in both source mode and render mode using the syntax appropriate for the active document format. Do not intercept them during IME composition, multi-caret editing, while focus is outside the editor (such as search or settings inputs), or when `Alt` (including `AltGr`) is held.
+
+| Shortcut | Action | Supported formats and syntax |
+| --- | --- | --- |
+| `Ctrl+B` | Toggle bold | Markdown `**…**`; XML, SRT, WebVTT `<b>…</b>` |
+| `Ctrl+I` | Toggle italic | Markdown `*…*`; XML, SRT, WebVTT `<i>…</i>` |
+| `Ctrl+U` | Toggle underline | Markdown, XML, SRT, WebVTT `<u>…</u>` |
+| `Ctrl+Shift+X` | Toggle strikethrough | Markdown `~~…~~`; XML, SRT `<s>…</s>` |
+| `Ctrl+E`, ``Ctrl+` `` | Toggle inline code | Markdown and plain text `` `…` ``; XML `<code>…</code>` |
+| `Ctrl+K` | Insert link | Markdown `[label](url)` |
+| `Ctrl+1`–`Ctrl+6`, `Ctrl+0` | Toggle heading levels 1–6 / clear heading | Markdown `# `–`###### ` |
+| `Ctrl+Shift+Q`, `Ctrl+Shift+.` | Toggle blockquote | Markdown `> ` |
+| `Ctrl+Shift+7` | Toggle ordered list | Markdown and plain text `1. ` |
+| `Ctrl+Shift+8` | Toggle unordered list | Markdown and plain text `- ` |
+| `Ctrl+Shift+9` | Toggle checkbox list | Markdown and plain text `[] ` |
+| `Ctrl+/` | Toggle line or block comment | Any format with comment syntax (`// `, `# `, `; `, `<!-- … -->`) |
+
+- In Markdown, `Ctrl+B` and `Ctrl+I` distinguish `*`, `**`, `***` (and `_`, `__`, `___`) counts so bold and italic toggle independently. For example, starting from `hello`: `Ctrl+B` → `**hello**`, `Ctrl+I` → `***hello***`, `Ctrl+B` → `*hello*`, and `Ctrl+I` → `hello`. Nested combinations such as `~~**hello**~~` or `**<u>hello</u>**` also locate and unwrap the targeted outer marker cleanly.
+- Keep leading and trailing horizontal whitespace outside inline emphasis delimiters. When a selection crosses blank lines, apply formatting per non-empty paragraph. With a collapsed caret, unwrap an enclosing span of the same format when inside one, wrap the current word when on a word, or insert empty markers with the caret centered when at an empty position or after whitespace.
+- Use a longer backtick fence when inline code already contains backticks. `Ctrl+K` produces `[](url)` with the caret inside `[]` when the selected text is already a web or mail URL, and `[label](url)` with `url` selected for ordinary text so the user can immediately type or paste a URL. In render mode, keep the link syntax visible while editing `url`, then render the formatted link once the user presses `Enter` or `Escape` or moves outside the URL range.
+- List shortcuts (`Ctrl+Shift+7`/`8`/`9`) convert cleanly between list and checkbox prefixes and synchronize connected ordered-list numbering above and below.
+- Do not modify lines inside fenced code blocks, cue index/timestamp/header lines in SRT or WebVTT, or unsupported formats (such as bold or comments in strict JSON, or bold/headings in plain text). Markdown table cells also support inline formatting shortcuts (`Ctrl+B`/`I`/`U`/`Shift+X`/`E`/`K`).
+- Each formatting or comment shortcut is recorded as one independent Undo unit, preserving selection direction and LF/CRLF line endings. No-op invocations create no Undo record.
+
 ## Undo and Redo
 
 An application with custom editing features should use one history system as the source of truth instead of mixing browser Undo history with application state.
@@ -654,6 +729,7 @@ When editing assistance is added or changed, verify at least the following:
 - `src/lib/editor-command-pipeline.ts`: shared execution path that validates unique command identifiers and priorities and stops at the first applicable command.
 - `src/lib/arrow-substitution.ts`: arrow-trigger recognition, source replacement, and final-caret calculation confirmed by Space.
 - `src/lib/markdown-heading-edit.ts`: calculation of Markdown heading-marker application and existing-level replacement confirmed by Space.
+- `src/lib/text-formatting.ts`: format-aware formatting and comment shortcut matching and inline/block toggle edits.
 - `src/lib/list-markers.ts`: list-marker recognition, sequence advancement, and depth-based style selection.
 - `src/lib/line-oriented-formats.ts` and `src/lib/markdown-settings.ts`: Markdown heading recognition and shared per-level display settings.
 - `src/lib/editor-undo.ts`: per-tab Undo and Redo history.

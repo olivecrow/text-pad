@@ -109,6 +109,7 @@
   .rich-content { overflow-wrap: break-word; word-break: keep-all; white-space: normal; line-height: inherit; }
   .rich-content.editable { cursor: text; user-select: none; }
   .rich-content.editable :global(a) { cursor: text; }
+  .rich-content.editable :global(.hl-checkbox) { cursor: pointer; }
   .rich-content :global(.rich-trailing-whitespace) { white-space: break-spaces; }
   .rich-content :global(.rich-block-boundary) { display: block; font-size: 4px; line-height: 4px; }
   .rich-content :global(p) { margin: .4em 0; }

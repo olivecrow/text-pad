@@ -1,3 +1,6 @@
+import type { EditorSelection } from './editor-selection';
+import type { TextChange } from './text-change';
+
 export interface ListMarker {
   indent: string;
   label: string;
@@ -9,6 +12,31 @@ export interface ListMarker {
 export type ListMarkerSeparator = 'dot' | 'right-parenthesis' | 'parentheses' | 'unordered';
 export type ListMarkerKind = 'upper-roman' | 'upper-alpha' | 'decimal' | 'lower-roman' | 'lower-alpha';
 export type ListMarkerFamily = 'ordered' | 'unordered';
+
+export interface ConnectedListMarkerMatch {
+  marker: ListMarker;
+  lineStart: number;
+  lineEnd: number;
+}
+
+export interface ListEditResult {
+  content: string;
+  selection: EditorSelection;
+}
+
+export interface IndentRenderLinesOptions {
+  indentUnit: string;
+  tabSize?: number;
+  isLineFencedCode?: (lineStart: number) => boolean;
+}
+
+export interface SyncOrderedListsAfterEditOptions {
+  change: TextChange;
+  inputType?: string;
+  tabSize?: number;
+  isLineFencedCode?: (lineStart: number) => boolean;
+  isBeforeLineFencedCode?: (lineStart: number) => boolean;
+}
 
 interface ListMarkerStyle {
   kind: ListMarkerKind;
@@ -235,35 +263,404 @@ function isRomanSequenceStep(previousLabel: string, currentLabel: string): boole
   return previousValue !== null && currentValue === previousValue + 1;
 }
 
+function isLabelSameCase(label: string, lowercase: boolean): boolean {
+  return /^[A-Za-z]+$/.test(label)
+    && label === (lowercase ? label.toLowerCase() : label.toUpperCase());
+}
+
+export function getInitialLabelForKind(kind: ListMarkerKind): string {
+  return getInitialLabel(kind);
+}
+
+export function isLabelCompatibleWithKind(label: string, kind: ListMarkerKind): boolean {
+  switch (kind) {
+    case 'decimal':
+      return /^\d+$/.test(label);
+    case 'upper-alpha':
+      return /^[A-Z]$/.test(label);
+    case 'lower-alpha':
+      return /^[a-z]$/.test(label);
+    case 'upper-roman':
+      return /^[MDCLXVI]+$/.test(label) && romanLabelToNumber(label) !== null;
+    case 'lower-roman':
+      return /^[mdclxvi]+$/.test(label) && romanLabelToNumber(label) !== null;
+  }
+}
+
+export function getNextLabelForKind(label: string, kind: ListMarkerKind): string | null {
+  switch (kind) {
+    case 'decimal':
+      return /^\d+$/.test(label) ? incrementDecimalLabel(label) : null;
+    case 'upper-alpha':
+      return /^[A-Z]$/.test(label) ? incrementAlphabeticLabel(label) : null;
+    case 'lower-alpha':
+      return /^[a-z]$/.test(label) ? incrementAlphabeticLabel(label) : null;
+    case 'upper-roman': {
+      if (!/^[MDCLXVI]+$/.test(label)) return null;
+      const value = romanLabelToNumber(label);
+      return value === null ? null : numberToRomanLabel(value + 1, false);
+    }
+    case 'lower-roman': {
+      if (!/^[mdclxvi]+$/.test(label)) return null;
+      const value = romanLabelToNumber(label);
+      return value === null ? null : numberToRomanLabel(value + 1, true);
+    }
+  }
+}
+
+export function inferOrderedListMarkerKind(
+  label: string,
+  previousLabel: string | null = null,
+  nextLabel: string | null = null
+): ListMarkerKind | null {
+  if (/^\d+$/.test(label)) return 'decimal';
+  if (!isListMarkerLabel(label)) return null;
+
+  const isLower = label === label.toLowerCase();
+  if (label.length > 1) {
+    return romanLabelToNumber(label) !== null
+      ? (isLower ? 'lower-roman' : 'upper-roman')
+      : null;
+  }
+
+  const alphaKind: ListMarkerKind = isLower ? 'lower-alpha' : 'upper-alpha';
+  const romanKind: ListMarkerKind = isLower ? 'lower-roman' : 'upper-roman';
+
+  if (previousLabel && isLabelSameCase(previousLabel, isLower)) {
+    if (isAlphabeticSequenceStep(previousLabel, label)) return alphaKind;
+    if (isRomanSequenceStep(previousLabel, label)) return romanKind;
+    if (previousLabel.length > 1 && romanLabelToNumber(previousLabel) !== null && romanLabelToNumber(label) !== null) {
+      return romanKind;
+    }
+    if (/^[A-Za-z]$/.test(previousLabel) && romanLabelToNumber(previousLabel) === null) {
+      return alphaKind;
+    }
+  }
+
+  if (nextLabel && isLabelSameCase(nextLabel, isLower)) {
+    if (isAlphabeticSequenceStep(label, nextLabel)) return alphaKind;
+    if (isRomanSequenceStep(label, nextLabel)) return romanKind;
+    if (nextLabel.length > 1 && romanLabelToNumber(nextLabel) !== null && romanLabelToNumber(label) !== null) {
+      return romanKind;
+    }
+    if (/^[A-Za-z]$/.test(nextLabel) && romanLabelToNumber(nextLabel) === null) {
+      return alphaKind;
+    }
+  }
+
+  if (label === 'I') return 'upper-roman';
+  if (label === 'i') return 'lower-roman';
+  return alphaKind;
+}
+
 export function getNextListMarkerLabel(label: string, previousLabel: string | null = null): string | null {
   if (unorderedListMarkerLabels.some((candidate) => candidate === label)) return label;
-  if (/^\d+$/.test(label)) return incrementDecimalLabel(label);
+  const kind = inferOrderedListMarkerKind(label, previousLabel);
+  return kind ? getNextLabelForKind(label, kind) : null;
+}
 
-  if (label.length > 1) {
-    const romanValue = romanLabelToNumber(label);
-    return romanValue === null
-      ? null
-      : numberToRomanLabel(romanValue + 1, label === label.toLowerCase());
+interface TextLineSlice {
+  start: number;
+  end: number;
+  ending: string;
+  originalText: string;
+  text: string;
+  isFencedCode: boolean;
+  mapRelativeOffset?: (offset: number) => number;
+}
+
+interface LocalLineBlock {
+  blockStart: number;
+  blockEnd: number;
+  lines: TextLineSlice[];
+}
+
+function getLeadingWhitespace(text: string): string {
+  return text.match(/^[ \t]*/)?.[0] ?? '';
+}
+
+function isBlankLine(text: string): boolean {
+  return /^[ \t]*$/.test(text);
+}
+
+function getLineStartOffset(text: string, offset: number): number {
+  if (offset <= 0) return 0;
+  return text.lastIndexOf('\n', offset - 1) + 1;
+}
+
+function getLineEndOffset(text: string, offset: number): number {
+  const nextLineBreak = text.indexOf('\n', offset);
+  if (nextLineBreak === -1) return text.length;
+  return nextLineBreak > 0 && text[nextLineBreak - 1] === '\r' ? nextLineBreak - 1 : nextLineBreak;
+}
+
+function getNextLineStartOffset(text: string, lineEnd: number): number | null {
+  if (lineEnd >= text.length) return null;
+  if (text.startsWith('\r\n', lineEnd)) return lineEnd + 2;
+  if (text[lineEnd] === '\n' || text[lineEnd] === '\r') return lineEnd + 1;
+  return null;
+}
+
+function getPreviousLineBounds(text: string, lineStart: number): { start: number; end: number } | null {
+  if (lineStart <= 0 || text[lineStart - 1] !== '\n') return null;
+  const end = lineStart > 1 && text[lineStart - 2] === '\r' ? lineStart - 2 : lineStart - 1;
+  const start = end <= 0 ? 0 : text.lastIndexOf('\n', end - 1) + 1;
+  return { start, end };
+}
+
+function extractLocalLineBlock(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number,
+  isLineFencedCode?: (lineStart: number) => boolean
+): LocalLineBlock {
+  const safeStart = Math.max(0, Math.min(rangeStart, text.length));
+  const safeEnd = Math.max(safeStart, Math.min(rangeEnd, text.length));
+  let blockStart = getLineStartOffset(text, safeStart);
+  let blockEnd = getLineEndOffset(text, safeEnd);
+
+  while (blockStart > 0) {
+    const previous = getPreviousLineBounds(text, blockStart);
+    if (!previous || isBlankLine(text.slice(previous.start, previous.end))) break;
+    blockStart = previous.start;
   }
 
-  if (previousLabel) {
-    if (isAlphabeticSequenceStep(previousLabel, label)) {
-      return incrementAlphabeticLabel(label);
+  let nextStart = getNextLineStartOffset(text, blockEnd);
+  while (nextStart !== null) {
+    const nextEnd = getLineEndOffset(text, nextStart);
+    if (isBlankLine(text.slice(nextStart, nextEnd))) break;
+    blockEnd = nextEnd;
+    nextStart = getNextLineStartOffset(text, blockEnd);
+  }
+
+  const lines: TextLineSlice[] = [];
+  let cursor = blockStart;
+  while (true) {
+    const lineEnd = getLineEndOffset(text, cursor);
+    const boundedEnd = Math.min(lineEnd, blockEnd);
+    const lineNextStart = boundedEnd < blockEnd ? getNextLineStartOffset(text, boundedEnd) : null;
+    const ending = lineNextStart !== null ? text.slice(boundedEnd, lineNextStart) : '';
+    const lineText = text.slice(cursor, boundedEnd);
+    lines.push({
+      start: cursor,
+      end: boundedEnd,
+      ending,
+      originalText: lineText,
+      text: lineText,
+      isFencedCode: isLineFencedCode?.(cursor) ?? false
+    });
+    if (lineNextStart === null || lineNextStart > blockEnd) break;
+    cursor = lineNextStart;
+  }
+
+  return { blockStart, blockEnd, lines };
+}
+
+function getLineMarker(line: TextLineSlice): ListMarker | null {
+  return line.isFencedCode ? null : getListMarkerAtStart(line.text);
+}
+
+function getLineIndentColumns(lineText: string, marker: ListMarker | null, tabSize: number): number {
+  return getTextColumns(marker?.indent ?? getLeadingWhitespace(lineText), 0, tabSize);
+}
+
+function findPreviousOrderedSiblingInBlock(
+  lines: TextLineSlice[],
+  fromIndex: number,
+  targetIndentColumns: number,
+  tabSize: number,
+  requiredSeparator?: ListMarkerSeparator
+): { index: number; marker: ListMarker } | null {
+  for (let i = fromIndex; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (isBlankLine(line.text)) return null;
+    const marker = getLineMarker(line);
+    const indentColumns = getLineIndentColumns(line.text, marker, tabSize);
+    if (indentColumns < targetIndentColumns) return null;
+    if (indentColumns > targetIndentColumns) continue;
+
+    if (!marker || marker.separator === 'unordered') return null;
+    if (requiredSeparator && marker.separator !== requiredSeparator) return null;
+    return { index: i, marker };
+  }
+  return null;
+}
+
+function findNextOrderedSiblingInBlock(
+  lines: TextLineSlice[],
+  fromIndex: number,
+  targetIndentColumns: number,
+  tabSize: number,
+  requiredSeparator?: ListMarkerSeparator
+): { index: number; marker: ListMarker } | null {
+  for (let i = fromIndex; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (isBlankLine(line.text)) return null;
+    const marker = getLineMarker(line);
+    const indentColumns = getLineIndentColumns(line.text, marker, tabSize);
+    if (indentColumns < targetIndentColumns) return null;
+    if (indentColumns > targetIndentColumns) continue;
+
+    if (!marker || marker.separator === 'unordered') return null;
+    if (requiredSeparator && marker.separator !== requiredSeparator) return null;
+    return { index: i, marker };
+  }
+  return null;
+}
+
+function inferOrderedKindInBlock(
+  lines: TextLineSlice[],
+  lineIndex: number,
+  marker: ListMarker,
+  tabSize: number
+): ListMarkerKind | null {
+  if (marker.separator === 'unordered') return null;
+  const targetIndentColumns = getTextColumns(marker.indent, 0, tabSize);
+  const previous = findPreviousOrderedSiblingInBlock(lines, lineIndex - 1, targetIndentColumns, tabSize, marker.separator);
+  const next = findNextOrderedSiblingInBlock(lines, lineIndex + 1, targetIndentColumns, tabSize, marker.separator);
+  return inferOrderedListMarkerKind(marker.label, previous?.marker.label ?? null, next?.marker.label ?? null);
+}
+
+function setLineMarkerLabel(line: TextLineSlice, marker: ListMarker, nextLabel: string): boolean {
+  const oldPrefixLength = marker.indent.length + marker.marker.length;
+  const nextMarkerText = formatListMarker(nextLabel, marker.separator, marker.spacing);
+  const nextLineText = `${marker.indent}${nextMarkerText}${line.text.slice(oldPrefixLength)}`;
+  if (nextLineText === line.text) return false;
+
+  const indentLength = marker.indent.length;
+  const nextPrefixLength = indentLength + nextMarkerText.length;
+  const prevMapper = line.mapRelativeOffset;
+  const mapThisChange = (offset: number): number => {
+    if (offset <= indentLength) return offset;
+    if (offset < oldPrefixLength) {
+      return indentLength + Math.min(offset - indentLength, nextMarkerText.length);
+    }
+    return nextPrefixLength + (offset - oldPrefixLength);
+  };
+  line.mapRelativeOffset = prevMapper
+    ? (offset: number) => mapThisChange(prevMapper(offset))
+    : mapThisChange;
+  line.text = nextLineText;
+  return true;
+}
+
+interface RenumberBlockSequenceOptions {
+  startIndex: number;
+  targetIndentColumns: number;
+  separator: ListMarkerSeparator;
+  kind: ListMarkerKind;
+  firstNewLabel: string;
+  expectedFirstOriginalLabel: string | null;
+  tabSize: number;
+}
+
+function renumberSequenceInBlock(lines: TextLineSlice[], options: RenumberBlockSequenceOptions): boolean {
+  let expectedOriginalLabel = options.expectedFirstOriginalLabel;
+  let nextNewLabel: string | null = options.firstNewLabel;
+  let changed = false;
+
+  for (let i = options.startIndex; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (isBlankLine(line.text)) break;
+
+    const marker = getLineMarker(line);
+    const indentColumns = getLineIndentColumns(line.text, marker, options.tabSize);
+    if (indentColumns < options.targetIndentColumns) break;
+    if (indentColumns > options.targetIndentColumns) continue;
+
+    if (!marker || marker.separator !== options.separator) break;
+    if (!isLabelCompatibleWithKind(marker.label, options.kind)) break;
+    if (expectedOriginalLabel !== null && marker.label !== expectedOriginalLabel) break;
+    if (!nextNewLabel) break;
+
+    changed = setLineMarkerLabel(line, marker, nextNewLabel) || changed;
+    expectedOriginalLabel = getNextLabelForKind(marker.label, options.kind);
+    nextNewLabel = getNextLabelForKind(nextNewLabel, options.kind);
+  }
+
+  return changed;
+}
+
+function computeLineOffsetDelta(
+  offset: number,
+  line: TextLineSlice,
+  moveFromLineStart: boolean
+): number {
+  if (offset < line.start) return 0;
+  if (offset === line.start && !moveFromLineStart) return 0;
+
+  const totalDelta = line.text.length - line.originalText.length;
+  if (offset >= line.end) return totalDelta;
+
+  const relativeOffset = offset - line.start;
+  if (!line.mapRelativeOffset) return 0;
+  return line.mapRelativeOffset(relativeOffset) - relativeOffset;
+}
+
+function buildBlockEditResult(
+  originalText: string,
+  block: LocalLineBlock,
+  selection: EditorSelection,
+  moveFromLineStart = false
+): ListEditResult | null {
+  let changed = false;
+  let startDelta = 0;
+  let endDelta = 0;
+  let blockText = '';
+
+  for (const line of block.lines) {
+    if (line.text !== line.originalText) {
+      changed = true;
+      startDelta += computeLineOffsetDelta(selection.start, line, moveFromLineStart);
+      endDelta += computeLineOffsetDelta(selection.end, line, moveFromLineStart);
+    }
+    blockText += line.text + line.ending;
+  }
+
+  if (!changed) return null;
+
+  return {
+    content: `${originalText.slice(0, block.blockStart)}${blockText}${originalText.slice(block.blockEnd)}`,
+    selection: {
+      start: selection.start + startDelta,
+      end: selection.end + endDelta,
+      ...(selection.direction ? { direction: selection.direction } : {})
+    }
+  };
+}
+
+export function findPreviousConnectedListMarker(
+  text: string,
+  lineStart: number,
+  targetIndentColumns: number,
+  options: {
+    tabSize?: number;
+    separator?: ListMarkerSeparator;
+    orderedOnly?: boolean;
+    isLineFencedCode?: (lineStart: number) => boolean;
+  } = {}
+): ConnectedListMarkerMatch | null {
+  const tabSize = options.tabSize ?? 4;
+  let previous = getPreviousLineBounds(text, lineStart);
+  while (previous) {
+    const lineText = text.slice(previous.start, previous.end);
+    if (isBlankLine(lineText)) return null;
+
+    const fenced = options.isLineFencedCode?.(previous.start) ?? false;
+    const marker = fenced ? null : getListMarkerAtStart(lineText);
+    const indentColumns = getLineIndentColumns(lineText, marker, tabSize);
+    if (indentColumns < targetIndentColumns) return null;
+    if (indentColumns > targetIndentColumns) {
+      previous = getPreviousLineBounds(text, previous.start);
+      continue;
     }
 
-    if (isRomanSequenceStep(previousLabel, label)) {
-      const romanValue = romanLabelToNumber(label);
-      return romanValue === null
-        ? null
-        : numberToRomanLabel(romanValue + 1, label === label.toLowerCase());
-    }
+    if (!marker) return null;
+    if (options.orderedOnly && marker.separator === 'unordered') return null;
+    if (options.separator && marker.separator !== options.separator) return null;
+    return { marker, lineStart: previous.start, lineEnd: previous.end };
   }
-
-  if (label === 'I' || label === 'i') {
-    return label === 'I' ? 'II' : 'ii';
-  }
-
-  return incrementAlphabeticLabel(label);
+  return null;
 }
 
 export function renumberFollowingListMarkerSequence(
@@ -273,72 +670,656 @@ export function renumberFollowingListMarkerSequence(
   previousLabel: string | null,
   insertedLabel: string,
   tabSize = 4,
-  operation: 'insert' | 'remove' = 'insert'
+  operation: 'insert' | 'remove' = 'insert',
+  firstNewLabelOverride?: string
 ): string {
   if (firstLineStart < 0 || firstLineStart >= text.length) return text;
+  if (currentMarker.separator === 'unordered') return text;
 
   const targetIndentColumns = getTextColumns(currentMarker.indent, 0, tabSize);
-  let originalPreviousPreviousLabel = previousLabel;
-  let originalPreviousLabel = currentMarker.label;
-  let renumberedPreviousPreviousLabel = currentMarker.label;
-  let renumberedPreviousLabel = insertedLabel;
-  let offset = firstLineStart;
-  let transformed = '';
-  let changed = false;
-  let firstRenumberedItem = true;
+  const block = extractLocalLineBlock(text, firstLineStart, firstLineStart);
+  const startIndex = block.lines.findIndex((line) => line.start === firstLineStart);
+  if (startIndex === -1) return text;
 
-  while (offset < text.length) {
-    const newlineIndex = text.indexOf('\n', offset);
-    const lineEnd = newlineIndex === -1
-      ? text.length
-      : text[newlineIndex - 1] === '\r'
-        ? newlineIndex - 1
-        : newlineIndex;
-    const nextLineStart = newlineIndex === -1 ? text.length : newlineIndex + 1;
-    const lineText = text.slice(offset, lineEnd);
-    if (/^[ \t]*$/.test(lineText)) break;
+  const nextCandidate = findNextOrderedSiblingInBlock(
+    block.lines,
+    startIndex,
+    targetIndentColumns,
+    tabSize,
+    currentMarker.separator
+  );
+  const kind = inferOrderedListMarkerKind(
+    currentMarker.label,
+    previousLabel,
+    nextCandidate?.marker.label ?? null
+  );
+  if (!kind) return text;
 
-    const marker = getListMarkerAtStart(lineText);
-    const indent = marker?.indent ?? lineText.match(/^[ \t]*/)?.[0] ?? '';
-    const indentColumns = getTextColumns(indent, 0, tabSize);
-    if (indentColumns < targetIndentColumns) break;
+  const expectedFirstOriginalLabel = getNextLabelForKind(currentMarker.label, kind);
+  if (!expectedFirstOriginalLabel) return text;
 
-    let nextLineText = lineText;
-    if (indentColumns === targetIndentColumns) {
-      if (!marker || marker.separator !== currentMarker.separator) break;
+  const firstNewLabel = firstNewLabelOverride
+    ?? (operation === 'remove'
+      ? currentMarker.label
+      : getNextLabelForKind(insertedLabel, kind));
+  if (!firstNewLabel) return text;
 
-      const expectedOriginalLabel = getNextListMarkerLabel(
-        originalPreviousLabel,
-        originalPreviousPreviousLabel
-      );
-      if (marker.label !== expectedOriginalLabel) break;
+  const changed = renumberSequenceInBlock(block.lines, {
+    startIndex,
+    targetIndentColumns,
+    separator: currentMarker.separator,
+    kind,
+    firstNewLabel,
+    expectedFirstOriginalLabel,
+    tabSize
+  });
+  if (!changed) return text;
 
-      const nextRenumberedLabel = operation === 'remove' && firstRenumberedItem
-        ? currentMarker.label
-        : getNextListMarkerLabel(renumberedPreviousLabel, renumberedPreviousPreviousLabel);
-      if (!nextRenumberedLabel) break;
-      firstRenumberedItem = false;
+  const blockText = block.lines.map((line) => line.text + line.ending).join('');
+  return `${text.slice(0, block.blockStart)}${blockText}${text.slice(block.blockEnd)}`;
+}
 
-      const bodyStart = marker.indent.length + marker.marker.length;
-      nextLineText = `${marker.indent}${formatListMarker(
-        nextRenumberedLabel,
-        marker.separator,
-        marker.spacing
-      )}${lineText.slice(bodyStart)}`;
-      changed ||= nextLineText !== lineText;
+export function alignFollowingOrderedListSequence(
+  text: string,
+  anchorLineStart: number,
+  tabSize = 4,
+  isLineFencedCode?: (lineStart: number) => boolean
+): string {
+  const lineEnd = getLineEndOffset(text, anchorLineStart);
+  const marker = isLineFencedCode?.(anchorLineStart)
+    ? null
+    : getListMarkerAtStart(text.slice(anchorLineStart, lineEnd));
+  if (!marker || marker.separator === 'unordered') return text;
 
-      originalPreviousPreviousLabel = originalPreviousLabel;
-      originalPreviousLabel = marker.label;
-      renumberedPreviousPreviousLabel = renumberedPreviousLabel;
-      renumberedPreviousLabel = nextRenumberedLabel;
+  const block = extractLocalLineBlock(text, anchorLineStart, lineEnd, isLineFencedCode);
+  const anchorIndex = block.lines.findIndex((line) => line.start === anchorLineStart);
+  if (anchorIndex === -1) return text;
+
+  const targetIndentColumns = getTextColumns(marker.indent, 0, tabSize);
+  const kind = inferOrderedKindInBlock(block.lines, anchorIndex, marker, tabSize);
+  const firstNewLabel = kind ? getNextLabelForKind(marker.label, kind) : null;
+  if (!kind || !firstNewLabel) return text;
+
+  const changed = renumberSequenceInBlock(block.lines, {
+    startIndex: anchorIndex + 1,
+    targetIndentColumns,
+    separator: marker.separator,
+    kind,
+    firstNewLabel,
+    expectedFirstOriginalLabel: null,
+    tabSize
+  });
+  if (!changed) return text;
+
+  const blockText = block.lines.map((line) => line.text + line.ending).join('');
+  return `${text.slice(0, block.blockStart)}${blockText}${text.slice(block.blockEnd)}`;
+}
+
+function getOutdentCount(indent: string, indentWidth: number): number {
+  if (indent.startsWith('\t')) return 1;
+  const leadingSpaces = indent.match(/^ +/)?.[0].length ?? 0;
+  return Math.min(leadingSpaces, indentWidth);
+}
+
+interface MovedLineRecord {
+  index: number;
+  oldMarker: ListMarker;
+  oldIndentColumns: number;
+  nextIndentColumns: number;
+}
+
+export function indentRenderLines(
+  text: string,
+  selection: EditorSelection,
+  outdent: boolean,
+  options: IndentRenderLinesOptions
+): ListEditResult | null {
+  const indentUnit = options.indentUnit;
+  const indentWidth = Math.max(1, indentUnit.length);
+  const tabSize = options.tabSize ?? indentWidth;
+
+  const selLineStart = getLineStartOffset(text, selection.start);
+  const adjustedEnd = selection.end > selection.start && text[selection.end - 1] === '\n'
+    ? selection.end - 1
+    : selection.end;
+  const selLineEnd = getLineEndOffset(text, adjustedEnd);
+
+  const block = extractLocalLineBlock(text, selLineStart, selLineEnd, options.isLineFencedCode);
+  const selStartIdx = block.lines.findIndex((line) => line.start === selLineStart);
+  const selEndIdx = block.lines.findIndex((line) => line.end === selLineEnd);
+  if (selStartIdx === -1 || selEndIdx === -1 || selEndIdx < selStartIdx) return null;
+
+  const movedOrderedLines: MovedLineRecord[] = [];
+  const touchedColumns = new Set<number>();
+
+  for (let i = selStartIdx; i <= selEndIdx; i += 1) {
+    const line = block.lines[i];
+    const oldMarker = getLineMarker(line);
+    const oldIndent = oldMarker?.indent ?? getLeadingWhitespace(line.text);
+    const removeCount = outdent ? getOutdentCount(oldIndent, indentWidth) : 0;
+    if (outdent && removeCount === 0) continue;
+
+    const nextIndent = outdent ? oldIndent.slice(removeCount) : `${indentUnit}${oldIndent}`;
+    const oldBodyStart = oldMarker ? oldIndent.length + oldMarker.marker.length : oldIndent.length;
+    const oldIndentColumns = getTextColumns(oldIndent, 0, tabSize);
+    const nextIndentColumns = getTextColumns(nextIndent, 0, tabSize);
+    const nextIndentLevel = Math.floor(nextIndentColumns / indentWidth);
+
+    let nextMarkerText = '';
+    if (oldMarker) {
+      if (oldMarker.separator === 'unordered') {
+        nextMarkerText = getListMarkerForIndentLevel(nextIndentLevel, oldMarker.spacing, 'unordered');
+      } else {
+        const previousSibling = findPreviousOrderedSiblingInBlock(block.lines, i - 1, nextIndentColumns, tabSize);
+        if (previousSibling) {
+          const prevKind = inferOrderedKindInBlock(block.lines, previousSibling.index, previousSibling.marker, tabSize);
+          const nextLabel = prevKind ? getNextLabelForKind(previousSibling.marker.label, prevKind) : null;
+          nextMarkerText = nextLabel
+            ? formatListMarker(nextLabel, previousSibling.marker.separator, oldMarker.spacing)
+            : getListMarkerForIndentLevel(nextIndentLevel, oldMarker.spacing, 'ordered');
+        } else {
+          let canSearchAfterSelection = true;
+          for (let j = i + 1; j <= selEndIdx; j += 1) {
+            const pendingLine = block.lines[j];
+            if (isBlankLine(pendingLine.text)) {
+              canSearchAfterSelection = false;
+              break;
+            }
+            const pendingMarker = getLineMarker(pendingLine);
+            const pendingOldIndent = pendingMarker?.indent ?? getLeadingWhitespace(pendingLine.text);
+            const pendingRemove = outdent ? getOutdentCount(pendingOldIndent, indentWidth) : 0;
+            const pendingNextIndent = outdent
+              ? pendingOldIndent.slice(pendingRemove)
+              : `${indentUnit}${pendingOldIndent}`;
+            if (getTextColumns(pendingNextIndent, 0, tabSize) < nextIndentColumns) {
+              canSearchAfterSelection = false;
+              break;
+            }
+          }
+
+          const followingSibling = canSearchAfterSelection
+            ? findNextOrderedSiblingInBlock(block.lines, selEndIdx + 1, nextIndentColumns, tabSize)
+            : null;
+          if (followingSibling) {
+            const followKind = inferOrderedKindInBlock(block.lines, followingSibling.index, followingSibling.marker, tabSize);
+            nextMarkerText = followKind
+              ? formatListMarker(getInitialLabelForKind(followKind), followingSibling.marker.separator, oldMarker.spacing)
+              : getListMarkerForIndentLevel(nextIndentLevel, oldMarker.spacing, 'ordered');
+          } else {
+            nextMarkerText = getListMarkerForIndentLevel(nextIndentLevel, oldMarker.spacing, 'ordered');
+          }
+        }
+
+        movedOrderedLines.push({
+          index: i,
+          oldMarker,
+          oldIndentColumns,
+          nextIndentColumns
+        });
+        touchedColumns.add(oldIndentColumns);
+        touchedColumns.add(nextIndentColumns);
+      }
     }
 
-    transformed += nextLineText + text.slice(lineEnd, nextLineStart);
-    offset = nextLineStart;
+    const nextBodyStart = nextIndent.length + nextMarkerText.length;
+    line.text = `${nextIndent}${nextMarkerText}${line.text.slice(oldBodyStart)}`;
+    line.mapRelativeOffset = (offset: number) => {
+      if (offset <= oldIndent.length) {
+        return outdent ? Math.max(0, offset - removeCount) : offset + indentUnit.length;
+      }
+      if (oldMarker && offset < oldBodyStart) {
+        return nextIndent.length + Math.min(offset - oldIndent.length, nextMarkerText.length);
+      }
+      return nextBodyStart + (offset - oldBodyStart);
+    };
   }
 
-  if (!changed) return text;
-  return `${text.slice(0, firstLineStart)}${transformed}${text.slice(offset)}`;
+  for (const targetColumns of touchedColumns) {
+    let lastMovedAtOrAboveEnd = -1;
+    for (const record of movedOrderedLines) {
+      if (record.oldIndentColumns === targetColumns || record.nextIndentColumns === targetColumns) {
+        lastMovedAtOrAboveEnd = Math.max(lastMovedAtOrAboveEnd, record.index);
+      }
+    }
+    if (lastMovedAtOrAboveEnd === -1) continue;
+
+    // 선택 안에서도 들여쓰기 변화가 없던 줄(예: 이미 깊이 0인 줄)은 바로 뒤 순번 맞춤 대상에 포함한다.
+    const movedIndices = new Set(movedOrderedLines.map((record) => record.index));
+    let scanStart = lastMovedAtOrAboveEnd + 1;
+    while (scanStart <= selEndIdx && movedIndices.has(scanStart)) {
+      scanStart += 1;
+    }
+
+    const firstFollow = findNextOrderedSiblingInBlock(block.lines, scanStart, targetColumns, tabSize);
+    if (!firstFollow) continue;
+
+    const anchor = findPreviousOrderedSiblingInBlock(
+      block.lines,
+      firstFollow.index - 1,
+      targetColumns,
+      tabSize
+    );
+
+    if (anchor) {
+      if (anchor.marker.separator !== firstFollow.marker.separator) continue;
+      const anchorKind = inferOrderedKindInBlock(block.lines, anchor.index, anchor.marker, tabSize);
+      if (!anchorKind || !isLabelCompatibleWithKind(firstFollow.marker.label, anchorKind)) continue;
+
+      const enteredSegment = movedOrderedLines.some((record) => (
+        record.nextIndentColumns === targetColumns
+        && record.index >= anchor.index
+        && record.index < firstFollow.index
+      ));
+      const initialLabel = getInitialLabelForKind(anchorKind);
+      if (!enteredSegment && firstFollow.marker.label === initialLabel) {
+        const lastVacated = [...movedOrderedLines]
+          .reverse()
+          .find((record) => (
+            record.oldIndentColumns === targetColumns
+            && record.index > anchor.index
+            && record.index < firstFollow.index
+          ));
+        const expectedAfterVacated = lastVacated
+          ? getNextLabelForKind(lastVacated.oldMarker.label, anchorKind)
+          : null;
+        if (firstFollow.marker.label !== expectedAfterVacated) continue;
+      }
+
+      const firstNewLabel = getNextLabelForKind(anchor.marker.label, anchorKind);
+      if (!firstNewLabel) continue;
+      renumberSequenceInBlock(block.lines, {
+        startIndex: firstFollow.index,
+        targetIndentColumns: targetColumns,
+        separator: anchor.marker.separator,
+        kind: anchorKind,
+        firstNewLabel,
+        expectedFirstOriginalLabel: null,
+        tabSize
+      });
+      continue;
+    }
+
+    // 위쪽 같은 깊이에 연결된 선행 항목이 없는 경우:
+    // 1) 이동한 항목이 더 얕은 부모가 되어 하위 목록이 새로 시작됐거나,
+    // 2) 최상단 첫 항목이 더 깊게 이동해 그 자리가 비었는지 확인한다.
+    let boundaryIndex = -1;
+    for (let i = firstFollow.index - 1; i >= 0; i -= 1) {
+      const line = block.lines[i];
+      if (isBlankLine(line.text)) {
+        boundaryIndex = i;
+        break;
+      }
+      const marker = getLineMarker(line);
+      const indentColumns = getLineIndentColumns(line.text, marker, tabSize);
+      if (indentColumns < targetColumns) {
+        boundaryIndex = i;
+        break;
+      }
+    }
+
+    const boundaryMovedShallower = boundaryIndex >= 0
+      ? movedOrderedLines.find((record) => (
+          record.index === boundaryIndex
+          && record.oldIndentColumns === targetColumns
+          && record.nextIndentColumns < targetColumns
+        ))
+      : undefined;
+
+    if (boundaryMovedShallower) {
+      if (boundaryMovedShallower.oldMarker.separator !== firstFollow.marker.separator) continue;
+      const followKind = inferOrderedKindInBlock(block.lines, firstFollow.index, firstFollow.marker, tabSize);
+      if (!followKind || !isLabelCompatibleWithKind(boundaryMovedShallower.oldMarker.label, followKind)) continue;
+
+      renumberSequenceInBlock(block.lines, {
+        startIndex: firstFollow.index,
+        targetIndentColumns: targetColumns,
+        separator: firstFollow.marker.separator,
+        kind: followKind,
+        firstNewLabel: getInitialLabelForKind(followKind),
+        expectedFirstOriginalLabel: null,
+        tabSize
+      });
+      continue;
+    }
+
+    const earliestVacatedDeeper = movedOrderedLines.find((record) => (
+      record.index > boundaryIndex
+      && record.index < firstFollow.index
+      && record.oldIndentColumns === targetColumns
+      && record.nextIndentColumns > targetColumns
+    ));
+    if (earliestVacatedDeeper) {
+      if (earliestVacatedDeeper.oldMarker.separator !== firstFollow.marker.separator) continue;
+      const followKind = inferOrderedKindInBlock(block.lines, firstFollow.index, firstFollow.marker, tabSize);
+      if (!followKind || !isLabelCompatibleWithKind(earliestVacatedDeeper.oldMarker.label, followKind)) continue;
+      if (firstFollow.marker.label === getInitialLabelForKind(followKind)) continue;
+
+      renumberSequenceInBlock(block.lines, {
+        startIndex: firstFollow.index,
+        targetIndentColumns: targetColumns,
+        separator: firstFollow.marker.separator,
+        kind: followKind,
+        firstNewLabel: earliestVacatedDeeper.oldMarker.label,
+        expectedFirstOriginalLabel: null,
+        tabSize
+      });
+    }
+  }
+
+  return buildBlockEditResult(text, block, selection, selection.start === selection.end);
+}
+
+interface BeforeSpanLine {
+  start: number;
+  end: number;
+  text: string;
+  marker: ListMarker | null;
+}
+
+function collectLinesInRange(text: string, start: number, end: number): BeforeSpanLine[] {
+  const lines: BeforeSpanLine[] = [];
+  const firstStart = getLineStartOffset(text, start);
+  const adjustedEnd = end > start && text[end - 1] === '\n' ? end - 1 : end;
+  const lastEnd = getLineEndOffset(text, adjustedEnd);
+
+  let cursor = firstStart;
+  while (cursor <= lastEnd) {
+    const lineEnd = getLineEndOffset(text, cursor);
+    const lineText = text.slice(cursor, lineEnd);
+    lines.push({
+      start: cursor,
+      end: lineEnd,
+      text: lineText,
+      marker: getListMarkerAtStart(lineText)
+    });
+    const nextStart = getNextLineStartOffset(text, lineEnd);
+    if (nextStart === null || nextStart > lastEnd) break;
+    cursor = nextStart;
+  }
+
+  return lines;
+}
+
+export function syncOrderedListsAfterEdit(
+  beforeContent: string,
+  afterContent: string,
+  afterSelection: EditorSelection,
+  options: SyncOrderedListsAfterEditOptions
+): ListEditResult | null {
+  if (options.inputType === 'insertFromPaste') return null;
+
+  const { change } = options;
+  const tabSize = options.tabSize ?? 4;
+  const beforeHasNewline = change.beforeText.includes('\n') || change.beforeText.includes('\r');
+  const afterHasNewline = change.afterText.includes('\n') || change.afterText.includes('\r');
+
+  // 1. 한 줄 안에서의 입력·수정·삭제
+  if (!beforeHasNewline && !afterHasNewline) {
+    const lineStart = getLineStartOffset(afterContent, change.rangeStart);
+    if (options.isLineFencedCode?.(lineStart)) return null;
+
+    const beforeLineEnd = getLineEndOffset(beforeContent, change.rangeStart);
+    const afterLineEnd = getLineEndOffset(afterContent, change.rangeStart);
+    const beforeLine = beforeContent.slice(lineStart, beforeLineEnd);
+    const afterLine = afterContent.slice(lineStart, afterLineEnd);
+
+    const beforeMarker = getListMarkerAtStart(beforeLine);
+    const afterMarker = getListMarkerAtStart(afterLine);
+
+    const orderedBefore = beforeMarker && beforeMarker.separator !== 'unordered' ? beforeMarker : null;
+    const orderedAfter = afterMarker && afterMarker.separator !== 'unordered' ? afterMarker : null;
+
+    const block = extractLocalLineBlock(afterContent, lineStart, afterLineEnd, options.isLineFencedCode);
+    const editedIdx = block.lines.findIndex((line) => line.start === lineStart);
+    if (editedIdx === -1) return null;
+
+    let changed = false;
+
+    // 순서 있는 글머리가 새로 완성되었거나 번호·구분자·들여쓰기가 바뀐 경우
+    if (
+      orderedAfter
+      && (
+        !orderedBefore
+        || orderedBefore.indent !== orderedAfter.indent
+        || orderedBefore.label !== orderedAfter.label
+        || orderedBefore.separator !== orderedAfter.separator
+      )
+    ) {
+      const targetIndentColumns = getTextColumns(orderedAfter.indent, 0, tabSize);
+      const kind = inferOrderedKindInBlock(block.lines, editedIdx, orderedAfter, tabSize);
+      const firstNewLabel = kind ? getNextLabelForKind(orderedAfter.label, kind) : null;
+      if (kind && firstNewLabel) {
+        changed = renumberSequenceInBlock(block.lines, {
+          startIndex: editedIdx + 1,
+          targetIndentColumns,
+          separator: orderedAfter.separator,
+          kind,
+          firstNewLabel,
+          expectedFirstOriginalLabel: null,
+          tabSize
+        }) || changed;
+      }
+    }
+
+    // 기존 순서 있는 글머리가 해제되었거나 다른 들여쓰기로 이동한 경우
+    if (
+      orderedBefore
+      && (!orderedAfter || orderedBefore.indent !== orderedAfter.indent || orderedBefore.separator !== orderedAfter.separator)
+    ) {
+      const oldIndentColumns = getTextColumns(orderedBefore.indent, 0, tabSize);
+      const prevBefore = findPreviousConnectedListMarker(beforeContent, lineStart, oldIndentColumns, {
+        tabSize,
+        separator: orderedBefore.separator,
+        orderedOnly: true,
+        isLineFencedCode: options.isBeforeLineFencedCode ?? options.isLineFencedCode
+      });
+      const firstFollowAfter = findNextOrderedSiblingInBlock(
+        block.lines,
+        editedIdx + 1,
+        oldIndentColumns,
+        tabSize,
+        orderedBefore.separator
+      );
+      const oldKind = inferOrderedListMarkerKind(
+        orderedBefore.label,
+        prevBefore?.marker.label ?? null,
+        firstFollowAfter?.marker.label ?? null
+      );
+      if (oldKind) {
+        const expectedBefore = prevBefore ? getNextLabelForKind(prevBefore.marker.label, oldKind) : null;
+        if (!prevBefore || expectedBefore === orderedBefore.label) {
+          const expectedFirstOriginalLabel = getNextLabelForKind(orderedBefore.label, oldKind);
+          if (expectedFirstOriginalLabel) {
+            changed = renumberSequenceInBlock(block.lines, {
+              startIndex: editedIdx + 1,
+              targetIndentColumns: oldIndentColumns,
+              separator: orderedBefore.separator,
+              kind: oldKind,
+              firstNewLabel: orderedBefore.label,
+              expectedFirstOriginalLabel,
+              tabSize
+            }) || changed;
+          }
+        }
+      }
+    }
+
+    return changed ? buildBlockEditResult(afterContent, block, afterSelection) : null;
+  }
+
+  // 2. 줄바꿈을 포함한 삭제(한 줄/여러 줄 삭제, 빈 줄 삭제로 목록 병합, 줄 합치기)
+  if (beforeHasNewline && !afterHasNewline && (!options.inputType || options.inputType.startsWith('delete'))) {
+    const beforeRangeEnd = change.rangeStart + change.beforeText.length;
+    const beforeFirstLineStart = getLineStartOffset(beforeContent, change.rangeStart);
+    const afterLineStart = getLineStartOffset(afterContent, change.rangeStart);
+    const afterLineEnd = getLineEndOffset(afterContent, change.rangeStart);
+    const deletedFromLineStart = change.rangeStart === beforeFirstLineStart;
+
+    const removedLines = collectLinesInRange(beforeContent, change.rangeStart, beforeRangeEnd);
+    // 줄 중간·끝에서 줄바꿈을 지워 아랫줄을 윗줄로 흡수한 경우, 흡수된 아랫줄의 글머리도 제거된 것으로 본다.
+    if (!deletedFromLineStart && change.beforeText.endsWith('\n') && beforeRangeEnd < beforeContent.length) {
+      const absorbedLineEnd = getLineEndOffset(beforeContent, beforeRangeEnd);
+      const absorbedText = beforeContent.slice(beforeRangeEnd, absorbedLineEnd);
+      removedLines.push({
+        start: beforeRangeEnd,
+        end: absorbedLineEnd,
+        text: absorbedText,
+        marker: getListMarkerAtStart(absorbedText)
+      });
+    }
+
+    const block = extractLocalLineBlock(afterContent, afterLineStart, afterLineEnd, options.isLineFencedCode);
+    const junctionIdx = block.lines.findIndex((line) => line.start === afterLineStart);
+    if (junctionIdx === -1) return null;
+
+    let changed = false;
+
+    // 2-a. 삭제된 구간에 순서 있는 글머리가 있었으면 해당 깊이의 뒤 항목 순번을 맞춘다.
+    const removedOrderedByColumn = new Map<number, { earliest: BeforeSpanLine; latest: BeforeSpanLine }>();
+    for (let idx = 0; idx < removedLines.length; idx += 1) {
+      const removed = removedLines[idx];
+      // 삭제가 줄 중간에서 시작해 첫 줄의 글머리가 그대로 유지된 경우는 제외한다.
+      if (idx === 0 && !deletedFromLineStart) {
+        const survivingMarker = getLineMarker(block.lines[junctionIdx]);
+        if (
+          removed.marker
+          && survivingMarker
+          && removed.marker.indent === survivingMarker.indent
+          && removed.marker.label === survivingMarker.label
+          && removed.marker.separator === survivingMarker.separator
+        ) {
+          continue;
+        }
+      }
+      if (!removed.marker || removed.marker.separator === 'unordered') continue;
+      const col = getTextColumns(removed.marker.indent, 0, tabSize);
+      const existing = removedOrderedByColumn.get(col);
+      if (!existing) {
+        removedOrderedByColumn.set(col, { earliest: removed, latest: removed });
+      } else {
+        existing.latest = removed;
+      }
+    }
+
+    const scanStart = deletedFromLineStart ? junctionIdx : junctionIdx + 1;
+
+    for (const [targetColumns, removedGroup] of removedOrderedByColumn) {
+      const firstFollow = findNextOrderedSiblingInBlock(block.lines, scanStart, targetColumns, tabSize);
+      if (!firstFollow) continue;
+
+      const anchor = findPreviousOrderedSiblingInBlock(block.lines, firstFollow.index - 1, targetColumns, tabSize);
+      if (anchor) {
+        if (anchor.marker.separator !== firstFollow.marker.separator) continue;
+        const anchorKind = inferOrderedKindInBlock(block.lines, anchor.index, anchor.marker, tabSize);
+        if (!anchorKind || !isLabelCompatibleWithKind(firstFollow.marker.label, anchorKind)) continue;
+
+        const latestMarker = removedGroup.latest.marker;
+        const expectedAfterRemoved = latestMarker && latestMarker.separator === anchor.marker.separator
+          ? getNextLabelForKind(latestMarker.label, anchorKind)
+          : null;
+        if (
+          firstFollow.marker.label === getInitialLabelForKind(anchorKind)
+          && firstFollow.marker.label !== expectedAfterRemoved
+        ) {
+          continue;
+        }
+
+        const firstNewLabel = getNextLabelForKind(anchor.marker.label, anchorKind);
+        if (!firstNewLabel) continue;
+        changed = renumberSequenceInBlock(block.lines, {
+          startIndex: firstFollow.index,
+          targetIndentColumns: targetColumns,
+          separator: anchor.marker.separator,
+          kind: anchorKind,
+          firstNewLabel,
+          expectedFirstOriginalLabel: null,
+          tabSize
+        }) || changed;
+      } else {
+        const earliestMarker = removedGroup.earliest.marker;
+        const latestMarker = removedGroup.latest.marker;
+        if (!earliestMarker || !latestMarker) continue;
+        if (earliestMarker.separator !== firstFollow.marker.separator) continue;
+
+        const prevBeforeEarliest = findPreviousConnectedListMarker(
+          beforeContent,
+          removedGroup.earliest.start,
+          targetColumns,
+          {
+            tabSize,
+            separator: earliestMarker.separator,
+            orderedOnly: true,
+            isLineFencedCode: options.isBeforeLineFencedCode
+          }
+        );
+        if (prevBeforeEarliest) continue;
+
+        const kind = inferOrderedListMarkerKind(
+          latestMarker.label,
+          earliestMarker !== latestMarker ? earliestMarker.label : null,
+          firstFollow.marker.label
+        );
+        if (!kind || !isLabelCompatibleWithKind(firstFollow.marker.label, kind)) continue;
+
+        const expectedFirstOriginalLabel = getNextLabelForKind(latestMarker.label, kind);
+        if (!expectedFirstOriginalLabel) continue;
+        changed = renumberSequenceInBlock(block.lines, {
+          startIndex: firstFollow.index,
+          targetIndentColumns: targetColumns,
+          separator: earliestMarker.separator,
+          kind,
+          firstNewLabel: earliestMarker.label,
+          expectedFirstOriginalLabel,
+          tabSize
+        }) || changed;
+      }
+    }
+
+    // 2-b. 빈 줄이나 일반 문단이 삭제되어 분리되어 있던 두 순서 목록이 이어진 경우
+    const lowerIdx = deletedFromLineStart ? junctionIdx : junctionIdx + 1;
+    if (lowerIdx >= 1 && lowerIdx < block.lines.length) {
+      const lowerLine = block.lines[lowerIdx];
+      const lowerMarker = getLineMarker(lowerLine);
+      if (lowerMarker && lowerMarker.separator !== 'unordered') {
+        const lowerColumns = getTextColumns(lowerMarker.indent, 0, tabSize);
+        const hadSeparatorLine = removedLines.some((line) => {
+          if (isBlankLine(line.text)) return true;
+          const col = getLineIndentColumns(line.text, line.marker, tabSize);
+          return col < lowerColumns || (col === lowerColumns && (!line.marker || line.marker.separator !== lowerMarker.separator));
+        });
+        if (hadSeparatorLine) {
+          const upperSibling = findPreviousOrderedSiblingInBlock(
+            block.lines,
+            lowerIdx - 1,
+            lowerColumns,
+            tabSize,
+            lowerMarker.separator
+          );
+          if (upperSibling) {
+            const upperKind = inferOrderedKindInBlock(block.lines, upperSibling.index, upperSibling.marker, tabSize);
+            if (upperKind && isLabelCompatibleWithKind(lowerMarker.label, upperKind)) {
+              const firstNewLabel = getNextLabelForKind(upperSibling.marker.label, upperKind);
+              if (firstNewLabel) {
+                changed = renumberSequenceInBlock(block.lines, {
+                  startIndex: lowerIdx,
+                  targetIndentColumns: lowerColumns,
+                  separator: upperSibling.marker.separator,
+                  kind: upperKind,
+                  firstNewLabel,
+                  expectedFirstOriginalLabel: null,
+                  tabSize
+                }) || changed;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return changed ? buildBlockEditResult(afterContent, block, afterSelection) : null;
+  }
+
+  return null;
 }
 
 export interface ListMarkerBackspaceEdit {
