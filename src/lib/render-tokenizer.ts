@@ -1,4 +1,5 @@
 import { getListMarkerAtStart } from './list-markers';
+import { getCodeFenceLengthAtLineStart, isClosingCodeFence } from './code-fence';
 import { getCheckboxMarkerAtStart } from './checkbox-markers';
 import type { MarkdownHeadingLevel } from './markdown-settings';
 import { getMarkdownInlineSpans } from './markdown-inline';
@@ -155,16 +156,6 @@ function processInlineTextInTree(tokens: Token[]) {
 
 function isWhitespaceChar(char: string | undefined): boolean {
   return !!char && whitespaceRegex.test(char);
-}
-
-function getCodeFenceLengthAtLineStart(line: string): number | null {
-  const match = line.match(/^[ \t]*(`{3,})/);
-  return match?.[1]?.length ?? null;
-}
-
-function isClosingCodeFence(line: string, openingFenceLength: number): boolean {
-  const match = line.match(/^[ \t]*(`{3,})([ \t]*)$/);
-  return !!match?.[1] && match[1].length >= openingFenceLength;
 }
 
 function getNextNonWhitespaceIndex(text: string, startIndex: number): number {

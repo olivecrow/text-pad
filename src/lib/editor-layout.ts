@@ -1,10 +1,11 @@
 import {
-  getListMarkerAtStart,
-  getListMarkerBodyStart,
+  resolveListLine,
+  type ListOwner,
   type ListMarker
 } from './list-markers';
 import { findLineIndexForOffset, getIndentInfo, getLineText } from './structured-rendering';
 import { isTextChangeTransition, type TextChange } from './text-change';
+import { getCodeFenceLengthAtLineStart, isClosingCodeFence } from './code-fence';
 
 export interface FencedCodeBlockRange {
   openingLineIndex: number;
@@ -34,17 +35,10 @@ export interface RenderedLineHeightMeasurements {
   heights: Record<number, number>;
 }
 
-interface ActiveListOwner {
-  marker: ListMarker;
-  lineIndex: number;
-}
-
 interface CachedLayoutLine {
   text: string;
   isFencedCode: boolean;
-  incomingOwnerKey: string;
-  outgoingOwner: ActiveListOwner | null;
-  outgoingOwnerKey: string;
+  outgoingOwner: ListOwner | null;
   outgoingGuideCount: number;
   listLayout: RenderListLineLayout | null;
   estimatedHeight: number;
@@ -143,6 +137,7 @@ export interface EditorLineLayout {
   uniformLineHeight: number | null;
   listLayouts: Array<RenderListLineLayout | null>;
   visitedLineCount: number;
+  getListOwner(lineIndex: number): ListOwner | null;
   getLineTop(lineIndex: number): number;
   getLineHeight(lineIndex: number): number;
   findLineIndex(offset: number): number;
@@ -189,10 +184,14 @@ export function createFencedCodeBlockCache(): FencedCodeBlockCache {
   };
 }
 
-function getOwnerKey(owner: ActiveListOwner | null): string {
-  if (!owner) return '';
-  const marker = owner.marker;
-  return `${owner.lineIndex}|${marker.indent}|${marker.label}|${marker.separator}|${marker.spacing}|${marker.marker}`;
+function sameListOwner(left: ListOwner | null, right: ListOwner | null): boolean {
+  while (left !== right) {
+    if (!left || !right || left.lineIndex !== right.lineIndex ||
+      left.marker.indent !== right.marker.indent || left.marker.marker !== right.marker.marker) return false;
+    left = left.parent;
+    right = right.parent;
+  }
+  return true;
 }
 
 function countWrappedVisualLines(
@@ -265,44 +264,30 @@ function createFencedLineLookup(
 function getLayoutLine(
   options: EditorLineLayoutOptions,
   lineIndex: number,
-  activeOwner: ActiveListOwner | null,
+  activeOwner: ListOwner | null,
   isFencedCode: boolean,
   inheritedGuideCount: number
 ): CachedLayoutLine {
-  const lineStart = options.lineStartOffsets[lineIndex] ?? 0;
   const lineText = getLineText(options.content, options.lineStartOffsets, lineIndex);
+  // 복합 서식으로 그리는 줄도 편집할 때는 같은 원문 소속을 사용한다.
+  const list = isFencedCode ? null
+    : resolveListLine(lineText, lineIndex, activeOwner, options.tabSize, options.getListContinuationIndent);
+  const outgoingOwner = list?.owner ?? null;
   const blockHeight = options.lineHeightOverrides?.get(lineIndex);
   if (blockHeight !== undefined) {
     const measured = options.measurements.content === options.content
       && options.measurements.context === options.measurementContext
       ? options.measurements.heights[lineIndex] : undefined;
     return {
-      text: lineText, isFencedCode: false, incomingOwnerKey: getOwnerKey(activeOwner),
-      outgoingOwner: null, outgoingOwnerKey: '', outgoingGuideCount: 0, listLayout: null,
+      text: lineText, isFencedCode, outgoingOwner, outgoingGuideCount: 0, listLayout: null,
       estimatedHeight: blockHeight,
       height: blockHeight === 0 ? 0 : measured ?? blockHeight
     };
   }
-  const incomingOwnerKey = getOwnerKey(activeOwner);
-  const currentListMarker = isFencedCode ? null : getListMarkerAtStart(lineText);
-  let nextOwner = isFencedCode ? null : activeOwner;
-  if (currentListMarker) nextOwner = { marker: currentListMarker, lineIndex };
 
-  let prefixLength = 0;
-  let listLayoutMarker: ListMarker | null = currentListMarker;
-  let ownerLineIndex = lineIndex;
-  if (currentListMarker) {
-    prefixLength = getListMarkerBodyStart(currentListMarker);
-  } else if (nextOwner) {
-    const continuationIndent = options.getListContinuationIndent(nextOwner.marker);
-    if (continuationIndent.length > 0 && lineText.startsWith(continuationIndent)) {
-      prefixLength = continuationIndent.length;
-      listLayoutMarker = nextOwner.marker;
-      ownerLineIndex = nextOwner.lineIndex;
-    } else {
-      nextOwner = null;
-    }
-  }
+  const listLayoutMarker = outgoingOwner?.marker;
+  const ownerLineIndex = outgoingOwner?.lineIndex ?? lineIndex;
+  const prefixLength = list?.prefixLength ?? 0;
 
   // 목록은 앞선 일반 줄의 안내선만 이어받으며 중첩 목록 자체의 선은 만들지 않는다.
   const outgoingGuideCount = isFencedCode
@@ -333,7 +318,6 @@ function getLayoutLine(
     wrappedWidth,
     options.measureTextEndWidth
   );
-  if (!currentListMarker && /^[ \t]*$/.test(lineText)) nextOwner = null;
 
   const estimatedHeight = Math.max(
     options.measuredLineHeight,
@@ -347,9 +331,7 @@ function getLayoutLine(
   return {
     text: lineText,
     isFencedCode,
-    incomingOwnerKey,
-    outgoingOwner: nextOwner,
-    outgoingOwnerKey: getOwnerKey(nextOwner),
+    outgoingOwner,
     outgoingGuideCount,
     listLayout,
     estimatedHeight,
@@ -361,8 +343,7 @@ function layoutLinesEqual(left: CachedLayoutLine | undefined, right: CachedLayou
   return !!left
     && left.text === right.text
     && left.isFencedCode === right.isFencedCode
-    && left.incomingOwnerKey === right.incomingOwnerKey
-    && left.outgoingOwnerKey === right.outgoingOwnerKey
+    && sameListOwner(left.outgoingOwner, right.outgoingOwner)
     && left.outgoingGuideCount === right.outgoingGuideCount
     && Math.abs(left.estimatedHeight - right.estimatedHeight) <= 0.001;
 }
@@ -380,6 +361,7 @@ function createLayoutView(
       uniformLineHeight,
       listLayouts: [],
       visitedLineCount: 0,
+      getListOwner: () => null,
       getLineTop: (lineIndex) => Math.max(0, lineIndex) * uniformLineHeight,
       getLineHeight: () => uniformLineHeight,
       findLineIndex: (offset) => Math.max(0, Math.min(Math.floor(Math.max(0, offset) / uniformLineHeight), lineCount - 1))
@@ -392,6 +374,7 @@ function createLayoutView(
     uniformLineHeight: null,
     listLayouts: cache.listLayouts,
     visitedLineCount: cache.visitedLineCount,
+    getListOwner: (lineIndex) => cache.lines[lineIndex]?.outgoingOwner ?? null,
     getLineTop: (lineIndex) => cache.heights.getTop(lineIndex),
     getLineHeight: (lineIndex) => cache.heights.getHeight(lineIndex, measuredLineHeight),
     findLineIndex: (offset) => cache.heights.findLine(offset)
@@ -445,7 +428,7 @@ export function getEditorLineLayout(
 
   if (!canIncrement || !options.change) {
     const lines: CachedLayoutLine[] = [];
-    let activeOwner: ActiveListOwner | null = null;
+    let activeOwner: ListOwner | null = null;
     let inheritedGuideCount = 0;
     const isFencedLine = createFencedLineLookup(options.fencedCodeRanges, 0);
     for (let lineIndex = 0; lineIndex < lineCount; lineIndex += 1) {
@@ -545,8 +528,7 @@ export function getFencedCodeBlockRanges(
     const lineEnd = lineStart + lineText.length;
 
     if (activeRange) {
-      const closingMatch = lineText.match(/^[ \t]*(`{3,})[ \t]*$/);
-      if (closingMatch?.[1] && closingMatch[1].length >= activeRange.fenceLength) {
+      if (isClosingCodeFence(lineText, activeRange.fenceLength)) {
         activeRange.closingBoundaryStart = lineStart > 0 && content[lineStart - 1] === '\n'
           ? (lineStart > 1 && content[lineStart - 2] === '\r' ? lineStart - 2 : lineStart - 1)
           : lineStart;
@@ -559,14 +541,14 @@ export function getFencedCodeBlockRanges(
       continue;
     }
 
-    const openingMatch = lineText.match(/^[ \t]*(`{3,})/);
-    if (!openingMatch?.[1]) continue;
+    const fenceLength = getCodeFenceLengthAtLineStart(lineText);
+    if (!fenceLength) continue;
     activeRange = {
       openingLineIndex: lineIndex,
       openingLineStart: lineStart,
       openingLineEnd: lineEnd,
       contentStart: lineStartOffsets[lineIndex + 1] ?? lineEnd,
-      fenceLength: openingMatch[1].length
+      fenceLength
     };
     ranges.push(activeRange);
   }

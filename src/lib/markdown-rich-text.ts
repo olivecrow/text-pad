@@ -1,10 +1,9 @@
-import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
-import { renderMappedMarkdown, markdownHtmlTags, markdownContainerTags, type MappedMarkdown } from './markdown-source-renderer';
+import { createMarkdownParser, renderMappedMarkdown, markdownHtmlTags, markdownContainerTags, type MappedMarkdown } from './markdown-source-renderer';
 
 // Markdown 문법은 공용 해석기에 맡기고, 문서가 앱 DOM에 넣을 수 있는 것은
 // 아래 표시 전용 태그와 속성으로 제한한다. 원문은 절대로 직렬화하지 않는다.
-const markdown = new MarkdownIt({ html: true, linkify: true, maxNesting: 32 });
+const markdown = createMarkdownParser();
 const tags = markdownHtmlTags;
 const containers = markdownContainerTags;
 

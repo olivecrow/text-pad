@@ -28,26 +28,31 @@
   import { getRichTextBoundary, getRichTextOffsetAtPoint, getRichSelectionRanges } from '$lib/markdown-rich-geometry';
   import { findMarkdownAnchorLine, type MarkdownRichBlock } from '$lib/markdown-rich-text';
   import { MarkdownPresentationCache } from '$lib/markdown-presentation';
-  import { replaceMarkdownSelection, repairMarkdownInput } from '$lib/markdown-edit';
+  import { deleteRenderedSelection, replaceMarkdownSelection, repairMarkdownInput } from '$lib/markdown-edit';
   import { getEditorInputMergeKey } from '$lib/editor-input';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { getCheckboxEnterEdit, getCheckboxMarkerAtStart } from "$lib/checkbox-markers";
   import {
     findPreviousConnectedListMarker,
     formatListMarker,
+    getEmptyListExit,
     getInitialLabelForKind,
     getListContinuationIndent,
     getListMarkerAtStart,
     getListMarkerBackspaceEdit,
+    getListMarkerBodyStart,
+    getNestedMarkerReplacement,
+    getTextColumns,
     getNextListMarkerLabel,
     indentRenderLines,
     inferOrderedListMarkerKind,
     renumberFollowingListMarkerSequence,
     syncOrderedListsAfterEdit,
+    type EmptyListExit,
     type ListMarker
   } from "$lib/list-markers";
   import { selectionCaret } from '$lib/editor-selection';
-  import { getMarkdownEditIndex, getInlineEditIndex, withDisclosureState, renderedDeletion } from '$lib/render-edit-model';
+  import { getListBreakOffset, getMarkdownEditIndex, getInlineEditIndex, withDisclosureState, renderedDeletion } from '$lib/render-edit-model';
   import { adjacentVisualRow, lowerBound } from '$lib/editor-navigation';
   import { EditorUndoHistory, EditorUndoWindowBudget, type EditorSelection, type EditorSnapshot, type EditorUndoHistoryState } from "$lib/editor-undo";
   import { adjacentTextOffset, caretSelection, cloneMultiCaret, normalizeMultiCaret, type CaretRange,
@@ -4153,7 +4158,7 @@
       formatId: activeDocumentFormat.id,
       commentSyntax: activeDocumentFormat.commentSyntax,
       isLineFencedCode: isLineInsideFencedCodeBlock,
-      tabSize: editorIndentUnit.length
+      tabSize
     });
     if (edit) {
       markdownHeadingReplacementCaret = null;
@@ -4330,10 +4335,26 @@
     return insertAtFence(content, selection, getFenceInsertionSite(selection.start), text);
   }
 
-  function getRenderSelectionEdit(content: string, selection: EditorSelection, text: string): EditorSnapshot {
+  function getSelectionBoundaryModel(offset: number) {
+    if (markdownRichByLine.has(findLineIndexForOffset(offset))) return getRenderEditModel(offset);
+    const start = getLineStartOffset(fileContent, offset);
+    const end = getLineEndOffset(fileContent, offset);
+    const line = fileContent.slice(start, end);
+    if (!line.includes('`')) return null;
+    if (activeDocumentFormat.id !== 'plain') return getRenderEditModel(offset);
+    if (isLineInsideFencedCodeBlock(start)) return null;
+    return { start, end, index: getInlineEditIndex(line, false, false) };
+  }
+
+  function getRenderSelectionEdit(content: string, selection: EditorSelection, text: string, selected = true): EditorSnapshot {
     if (isRenderMode && isActiveDocumentRenderEnabled) {
       const fenced = getFencedInsertionEdit(content, selection, text);
       if (fenced) return fenced;
+      if (selected && !text && selection.start < selection.end
+        && (activeDocumentFormat.id === 'markdown' || activeDocumentFormat.id === 'plain')) {
+        return deleteRenderedSelection(content, selection, markdownPresentation.regions,
+          !markdownRenderSettings.hideHeadingMarkers, getSelectionBoundaryModel);
+      }
       if (activeDocumentFormat.id === 'markdown') {
         return replaceMarkdownSelection(content, selection, text, markdownPresentation.regions, !markdownRenderSettings.hideHeadingMarkers);
       }
@@ -4365,7 +4386,7 @@
     return syncOrderedListsAfterEdit(beforeContent, after.content, after.selection, {
       change,
       inputType,
-      tabSize: editorIndentUnit.length,
+      tabSize,
       isLineFencedCode: isAfterLineFenced,
       isBeforeLineFencedCode: isLineInsideFencedCodeBlock
     });
@@ -4415,7 +4436,10 @@
           markdownSyntaxEditRange = null;
         }
       }
-      let safe = (change && !change.beforeText ? getFencedInsertionEdit(before.content, before.selection, change.afterText) : null)
+      const deletingSelection = !isEditingSyntaxRange && before.selection.start < before.selection.end
+        && pendingInput?.inputType.startsWith('delete') && change && !change.afterText;
+      let safe = deletingSelection ? getRenderSelectionEdit(before.content, before.selection, '')
+        : (change && !change.beforeText ? getFencedInsertionEdit(before.content, before.selection, change.afterText) : null)
         ?? (!isEditingSyntaxRange && activeDocumentFormat.id === 'markdown' ? repairMarkdownInput(before, inputResult.snapshot, change,
           markdownPresentation.regions, !markdownRenderSettings.hideHeadingMarkers) : inputResult.snapshot);
       if (pendingInput && pendingInput.inputType !== 'insertFromPaste') {
@@ -4807,18 +4831,6 @@
     clearRenderedPairHighlight();
   });
 
-  function getEditorIndentColumns(indent: string): number {
-    let columns = 0;
-    for (const char of indent) {
-      if (char === '\t') {
-        columns += editorIndentUnit.length - (columns % editorIndentUnit.length);
-      } else {
-        columns += 1;
-      }
-    }
-    return columns;
-  }
-
   function getRenderOutdentCount(indent: string): number {
     if (indent.startsWith('\t')) return 1;
     return Math.min(indent.match(/^ {1,4}/)?.[0].length ?? 0, editorIndentUnit.length);
@@ -4845,6 +4857,7 @@
 
     const lineStart = getLineStartOffset(fileContent, start);
     const lineEnd = getLineEndOffset(fileContent, start);
+    if (isLineInsideFencedCodeBlock(lineStart)) return false;
     const edit = getListMarkerBackspaceEdit(
       fileContent.slice(lineStart, lineEnd),
       start - lineStart
@@ -4897,7 +4910,7 @@
     const selection = getTextareaSelectionInContent();
     const result = indentRenderLines(fileContent, selection, event.shiftKey, {
       indentUnit: editorIndentUnit,
-      tabSize: editorIndentUnit.length,
+      tabSize,
       isLineFencedCode: isLineInsideFencedCodeBlock
     });
     if (!result) return true;
@@ -5083,9 +5096,9 @@
     return findPreviousConnectedListMarker(
       text,
       lineStart,
-      getEditorIndentColumns(currentMarker.indent),
+      getTextColumns(currentMarker.indent, 0, tabSize),
       {
-        tabSize: editorIndentUnit.length,
+        tabSize,
         separator: currentMarker.separator,
         isLineFencedCode: isLineInsideFencedCodeBlock
       }
@@ -5117,8 +5130,7 @@
       marker,
       previous?.label ?? null,
       previous?.label ?? marker.label,
-      editorIndentUnit.length,
-      'remove'
+      { tabSize, isLineFencedCode: isLineInsideFencedCodeBlock, operation: 'remove' }
     );
   }
 
@@ -5136,42 +5148,31 @@
     return `${marker.indent}${' '.repeat(additionalSpaceCount)}`;
   }
 
-  function getListContinuationOwner(
-    text: string,
-    lineStart: number,
-    lineText: string
-  ): { marker: ListMarker; lineStart: number } | null {
-    if (getListMarkerAtStart(lineText)) return null;
+  function handleNestedListMarkerSpace(event: KeyboardEvent): boolean {
+    if (event.key !== ' ' || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return false;
+    const { start, end } = getTextareaSelectionInContent();
+    if (start !== end || start !== getLineEndOffset(fileContent, start)) return false;
+    const line = findLineIndexForOffset(start);
+    const owner = renderLineLayout.getListOwner(line);
+    if (!owner?.parent || owner.lineIndex !== line) return false;
+    const lineStart = lineStartOffsets[line];
+    const replacement = getNestedMarkerReplacement(fileContent.slice(lineStart, start), owner.marker);
+    if (!replacement) return false;
 
-    const continuationIndent = getLeadingWhitespace(lineText);
-    if (continuationIndent.length === 0) return null;
-
-    const continuationColumns = getEditorIndentColumns(continuationIndent);
-    let previousLineBounds = getPreviousLineBounds(text, lineStart);
-    while (previousLineBounds) {
-      const previousLine = text.slice(previousLineBounds.start, previousLineBounds.end);
-      if (/^[ \t]*$/.test(previousLine)) return null;
-
-      const previousMarker = getListMarkerAtStart(previousLine);
-      if (previousMarker) {
-        if (getMeasuredListContinuationIndent(previousMarker) === continuationIndent) {
-          return { marker: previousMarker, lineStart: previousLineBounds.start };
-        }
-        if (getEditorIndentColumns(previousMarker.indent) < continuationColumns) return null;
-      } else if (getEditorIndentColumns(getLeadingWhitespace(previousLine)) < continuationColumns) {
-        return null;
-      }
-
-      previousLineBounds = getPreviousLineBounds(text, previousLineBounds.start);
-    }
-
-    return null;
+    event.preventDefault();
+    const caret = lineStart + replacement.length;
+    const rawEdit = {
+      content: fileContent.slice(0, lineStart) + replacement + fileContent.slice(end),
+      selection: { start: caret, end: caret }
+    };
+    const edit = applyRenderOrderedListSync(fileContent, rawEdit, 'insertText') ?? rawEdit;
+    commitRenderEditorEdit(edit.content, edit.selection);
+    return true;
   }
 
   function commitRenderNextListItem(
     event: KeyboardEvent,
-    start: number,
-    end: number,
+    split: number,
     currentLineEnd: number,
     ownerLineStart: number,
     currentMarker: ListMarker
@@ -5181,7 +5182,7 @@
     if (!nextLabel) return false;
 
     const nextMarker = formatListMarker(nextLabel, currentMarker.separator, currentMarker.spacing);
-    const insertText = `${getPreferredNewline(fileContent, start)}${currentMarker.indent}${nextMarker}`;
+    const insertText = `${getPreferredNewline(fileContent, split)}${currentMarker.indent}${nextMarker}`;
     const followingLineStart = getNextLineStartOffset(fileContent, currentLineEnd);
     const renumberedContent = followingLineStart === null
       ? fileContent
@@ -5191,98 +5192,43 @@
           currentMarker,
           previousMarker?.label ?? null,
           nextLabel,
-          editorIndentUnit.length
+          { tabSize, isLineFencedCode: isLineInsideFencedCodeBlock }
         );
 
     event.preventDefault();
-    commitRenderEditorEdit(`${renumberedContent.slice(0, start)}${insertText}${renumberedContent.slice(end)}`, {
-      start: start + insertText.length,
-      end: start + insertText.length
+    commitRenderEditorEdit(`${renumberedContent.slice(0, split)}${insertText}${renumberedContent.slice(split)}`, {
+      start: split + insertText.length,
+      end: split + insertText.length
     });
     return true;
   }
 
-  function getEarlierListItemAtIndent(
+  function commitRenderEmptyListExit(
+    event: KeyboardEvent,
     lineStart: number,
-    indent: string,
-    childIndent?: string
-  ): { marker: ListMarker; lineStart: number } | null {
-    const targetColumns = getEditorIndentColumns(indent);
-    const childColumns = childIndent === undefined ? undefined : getEditorIndentColumns(childIndent);
-    let previousLine = getPreviousLineBounds(fileContent, lineStart);
-    while (previousLine) {
-      const text = fileContent.slice(previousLine.start, previousLine.end);
-      if (/^[ \t]*$/.test(text)) return null;
-      const marker = getListMarkerAtStart(text);
-      const columns = getEditorIndentColumns(marker?.indent ?? getLeadingWhitespace(text));
-      if (marker && childColumns !== undefined && columns < childColumns) return { marker, lineStart: previousLine.start };
-      if (columns < targetColumns) return null;
-      if (columns === targetColumns) {
-        return marker ? { marker, lineStart: previousLine.start } : null;
-      }
-      previousLine = getPreviousLineBounds(fileContent, previousLine.start);
-    }
-    return null;
-  }
-
-  function handleRenderExitEmptyListEnter(event: KeyboardEvent): boolean {
-    if (!textareaEl || event.isComposing) return false;
-    if (event.key !== 'Enter') return false;
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
-
-    const { start, end } = getTextareaSelectionInContent();
-    if (start !== end) return false;
-
-    const lineStart = getLineStartOffset(fileContent, start);
-    const lineEnd = getLineEndOffset(fileContent, start);
-    const currentMarker = getListMarkerAtStart(fileContent.slice(lineStart, lineEnd));
-    if (!currentMarker) return false;
-
-    const markerStart = lineStart + currentMarker.indent.length;
-    const markerEnd = markerStart + currentMarker.marker.length;
-    if (start !== lineEnd || markerEnd !== lineEnd) return false;
-
-    const nextIndent = currentMarker.indent.slice(getRenderOutdentCount(currentMarker.indent));
-    let replacement = nextIndent;
-    let promotedToParent = false;
+    lineEnd: number,
+    currentMarker: ListMarker,
+    { replacement, promoted }: EmptyListExit
+  ): boolean {
     let nextContent = fileContent;
-    if (currentMarker.indent.length > 0) {
-      const earlier = getEarlierListItemAtIndent(lineStart, nextIndent, currentMarker.indent);
-      if (earlier) {
-        const previous = getEarlierListItemAtIndent(earlier.lineStart, earlier.marker.indent);
-        const previousLabel = previous?.marker.separator === earlier.marker.separator
-          ? previous.marker.label : null;
-        const nextLabel = getNextListMarkerLabel(earlier.marker.label, previousLabel);
-        if (nextLabel) {
-          promotedToParent = true;
-          replacement = `${earlier.marker.indent}${formatListMarker(nextLabel, earlier.marker.separator, earlier.marker.spacing)}`;
-          const followingLineStart = getNextLineStartOffset(fileContent, lineEnd);
-          if (currentMarker.separator !== 'unordered' && followingLineStart !== null) {
-            const prevCurrent = getPreviousListMarker(fileContent, lineStart, currentMarker);
-            const currentKind = inferOrderedListMarkerKind(currentMarker.label, prevCurrent?.label ?? null);
-            if (currentKind) {
-              nextContent = renumberFollowingListMarkerSequence(
-                nextContent,
-                followingLineStart,
-                currentMarker,
-                prevCurrent?.label ?? null,
-                currentMarker.label,
-                editorIndentUnit.length,
-                'remove',
-                getInitialLabelForKind(currentKind)
-              );
-            }
-          }
-          if (earlier.marker.separator !== 'unordered' && followingLineStart !== null) {
-            nextContent = renumberFollowingListMarkerSequence(
-              nextContent, followingLineStart, earlier.marker, previousLabel, nextLabel, editorIndentUnit.length
-            );
-          }
+    const followingLineStart = getNextLineStartOffset(fileContent, lineEnd);
+    if (!promoted) {
+      nextContent = renumberAfterRemovedListMarker(lineStart, lineEnd, currentMarker);
+    } else if (followingLineStart !== null) {
+      const options = { tabSize, isLineFencedCode: isLineInsideFencedCodeBlock };
+      if (currentMarker.separator !== 'unordered') {
+        const previous = getPreviousListMarker(fileContent, lineStart, currentMarker)?.label ?? null;
+        const kind = inferOrderedListMarkerKind(currentMarker.label, previous);
+        if (kind) {
+          nextContent = renumberFollowingListMarkerSequence(
+            nextContent, followingLineStart, currentMarker, previous, currentMarker.label,
+            { ...options, operation: 'remove', firstNewLabelOverride: getInitialLabelForKind(kind) }
+          );
         }
       }
-    }
-    if (!promotedToParent) {
-      nextContent = renumberAfterRemovedListMarker(lineStart, lineEnd, currentMarker);
+      nextContent = renumberFollowingListMarkerSequence(
+        nextContent, followingLineStart, promoted.marker, promoted.previousLabel, promoted.nextLabel, options
+      );
     }
 
     event.preventDefault();
@@ -5294,68 +5240,42 @@
     return true;
   }
 
-  function handleRenderContinueListEnter(event: KeyboardEvent): boolean {
-    if (!textareaEl || event.isComposing) return false;
-    if (event.key !== 'Enter') return false;
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
-
-    const { start, end } = getTextareaSelectionInContent();
-    if (start !== end) return false;
-
-    const lineStart = getLineStartOffset(fileContent, start);
-    const lineEnd = getLineEndOffset(fileContent, start);
-    const currentMarker = getListMarkerAtStart(fileContent.slice(lineStart, lineEnd));
-    if (!currentMarker) return false;
-
-    const markerEnd = lineStart + currentMarker.indent.length + currentMarker.marker.length;
-    if (start < markerEnd) return false;
-
-    return commitRenderNextListItem(event, start, end, lineEnd, lineStart, currentMarker);
-  }
-
-  function handleRenderListContinuationEnter(event: KeyboardEvent): boolean {
-    if (!textareaEl || event.isComposing) return false;
-    if (event.key !== 'Enter') return false;
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
-
-    const { start, end } = getTextareaSelectionInContent();
-    if (start !== end) return false;
-
-    const lineStart = getLineStartOffset(fileContent, start);
-    const lineEnd = getLineEndOffset(fileContent, start);
-    const currentLine = fileContent.slice(lineStart, lineEnd);
-    const owner = getListContinuationOwner(fileContent, lineStart, currentLine);
-    if (!owner) return false;
-
-    const continuationIndent = getLeadingWhitespace(currentLine);
-    if (start < lineStart + continuationIndent.length) return false;
-
-    return commitRenderNextListItem(event, start, end, lineEnd, owner.lineStart, owner.marker);
-  }
-
-  function handleRenderListSoftBreakEnter(event: KeyboardEvent): boolean {
-    if (!textareaEl || event.isComposing) return false;
-    if (event.key !== 'Enter' || !event.shiftKey) return false;
+  function handleRenderListEnter(event: KeyboardEvent): boolean {
+    if (!textareaEl || event.isComposing || event.key !== 'Enter') return false;
     if (event.ctrlKey || event.altKey || event.metaKey) return false;
 
     const { start, end } = getTextareaSelectionInContent();
     if (start !== end) return false;
 
-    const lineStart = getLineStartOffset(fileContent, start);
+    const line = findLineIndexForOffset(start);
+    const owner = renderLineLayout.getListOwner(line);
+    if (!owner) return false;
+    const lineStart = lineStartOffsets[line];
     const lineEnd = getLineEndOffset(fileContent, start);
-    const currentMarker = getListMarkerAtStart(fileContent.slice(lineStart, lineEnd));
-    if (!currentMarker) return false;
+    const marker = owner.marker;
+    const isItem = owner.lineIndex === line;
+    const prefixLength = isItem ? getListMarkerBodyStart(marker)
+      : getRenderListLineLayout(line)?.prefixLength ?? getLeadingWhitespace(fileContent.slice(lineStart, lineEnd)).length;
+    if (start < lineStart + prefixLength) return false;
 
-    const markerEnd = lineStart + currentMarker.indent.length + currentMarker.marker.length;
-    if (start < markerEnd) return false;
+    if (!event.shiftKey && isItem) {
+      const exit = getEmptyListExit(fileContent.slice(lineStart, lineEnd), owner, editorIndentUnit.length,
+        parent => getPreviousListMarker(fileContent, lineStartOffsets[parent.lineIndex], parent.marker)?.label ?? null);
+      if (exit) return commitRenderEmptyListExit(event, lineStart, lineEnd, marker, exit);
+    }
 
-    const continuationIndent = getMeasuredListContinuationIndent(currentMarker);
-    const insertText = `${getPreferredNewline(fileContent, start)}${continuationIndent}`;
+    const split = start === lineEnd ? start : getListBreakOffset(fileContent,
+      activeDocumentFormat.id === 'plain' ? getSelectionBoundaryModel(start) : getRenderEditModel(start), start, lineEnd);
+    if (!event.shiftKey) {
+      return commitRenderNextListItem(event, split, lineEnd, lineStartOffsets[owner.lineIndex], marker);
+    }
 
+    const indent = isItem ? getMeasuredListContinuationIndent(marker) : fileContent.slice(lineStart, lineStart + prefixLength);
+    const insertText = getPreferredNewline(fileContent, split) + indent;
     event.preventDefault();
-    commitRenderEditorEdit(`${fileContent.slice(0, start)}${insertText}${fileContent.slice(end)}`, {
-      start: start + insertText.length,
-      end: start + insertText.length
+    commitRenderEditorEdit(fileContent.slice(0, split) + insertText + fileContent.slice(split), {
+      start: split + insertText.length,
+      end: split + insertText.length
     });
     return true;
   }
@@ -5494,6 +5414,9 @@
     const lineStart = getLineStartOffset(fileContent, start);
     const line = fileContent.slice(lineStart, getLineEndOffset(fileContent, start));
     const localCaret = start - lineStart;
+    // 열린 블록의 닫는 줄은 입력한 백틱만 받는다. 짧은 묶음은 코드 내용으로 남는다.
+    if (event.key === '`' && /^[ \t]*`*$/u.test(line.slice(0, localCaret))
+      && isLineInsideFencedCodeBlock(lineStart)) return false;
     const adjacentPair = renderAutoClosingCharacters.has(event.key) && fileContent[start] === event.key
       ? getPairedDelimiterHighlightAtCaret(line, localCaret, createPairedDelimiterIndex(line)) : null;
     const isExistingCloser = adjacentPair?.closing === localCaret
@@ -5519,7 +5442,6 @@
       && fileContent.slice(start - 2, start) === '``'
       && fileContent[start] !== '`'
     ) {
-      const lineStart = getLineStartOffset(fileContent, start);
       const lineIndent = fileContent.slice(lineStart, start - 2);
       if (/^[ \t]*$/.test(lineIndent)) {
         event.preventDefault();
@@ -5684,11 +5606,9 @@
     { id: 'fenced-code-boundary-deletion-guard', priority: 30, execute: handleRenderFencedCodeBoundaryDeletion },
     { id: 'checkbox-deletion', priority: 34, execute: handleRenderCheckboxDeletion },
     { id: 'auto-pair-backspace', priority: 35, execute: handleRenderAutoPairBackspace },
-    { id: 'list-soft-break-enter', priority: 50, execute: handleRenderListSoftBreakEnter },
+    { id: 'list-soft-break-enter', priority: 50, execute: event => event.shiftKey && handleRenderListEnter(event) },
     { id: 'checkbox-enter', priority: 55, execute: handleRenderCheckboxEnter },
-    { id: 'empty-list-exit-enter', priority: 60, execute: handleRenderExitEmptyListEnter },
-    { id: 'continue-list-enter', priority: 70, execute: handleRenderContinueListEnter },
-    { id: 'list-continuation-enter', priority: 80, execute: handleRenderListContinuationEnter },
+    { id: 'list-enter', priority: 60, execute: event => !event.shiftKey && handleRenderListEnter(event) },
     { id: 'json-pair-enter', priority: 85, execute: handleRenderJsonPairEnter },
     { id: 'markdown-enter', priority: 87, execute: event => event.key === 'Enter' && handleRenderedTextKey(event) },
     { id: 'preserve-indent-enter', priority: 90, execute: handleRenderPreserveIndentEnter },
@@ -5698,6 +5618,7 @@
     { id: 'tab-indent', priority: 130, execute: handleRenderTabIndent },
     { id: 'indent-backspace', priority: 140, execute: handleRenderIndentBackspace },
     { id: 'rendered-text-edit', priority: 150, execute: handleRenderedTextKey },
+    { id: 'nested-list-marker-space', priority: 155, execute: handleNestedListMarkerSpace },
     { id: 'markdown-heading-space', priority: 160, execute: handleRenderMarkdownHeadingSpace },
     { id: 'auto-substitution-space', priority: 170, execute: handleRenderAutoSubstitutionSpace },
     { id: 'auto-pair-input', priority: 180, execute: handleRenderAutoPairInput }
@@ -6093,7 +6014,7 @@
     if (start === end) {
       const range = getMultiCaretDeletion({ anchor: start, head: start }, 1, false);
       if (range) {
-        const rawEdit = getRenderSelectionEdit(fileContent, range, '');
+        const rawEdit = getRenderSelectionEdit(fileContent, range, '', false);
         const edit = applyRenderOrderedListSync(fileContent, rawEdit, 'deleteContentForward') ?? rawEdit;
         commitManualEditorEdit(edit.content, edit.selection);
       }

@@ -3,7 +3,25 @@ import { getCheckboxMarkerAtStart } from './checkbox-markers';
 
 // 표시 문자열을 원문에서 재검색하지 않고 해석기가 소비한 범위를 기록한다.
 // 이 해석기는 편집 가능한 복합 블록에만 사용한다. 원문은 재직렬화하지 않는다.
-const parser = new MarkdownIt({ html: true, linkify: true, maxNesting: 32 });
+export function createMarkdownParser() {
+  const markdown = new MarkdownIt({ html: true, linkify: true, maxNesting: 32 });
+  // 목록 본문 아래 입력 중인 단일 '-'는 제목 밑줄이 아니다. 공백과 첫 글자를
+  // 넣기 전에도 해당 원문 줄에 입력 위치가 남아 있어야 한다.
+  const heading = markdown.block.ruler.__rules__.find(rule => rule.name === 'lheading')!;
+  const parseHeading = heading.fn;
+  markdown.block.ruler.at('lheading', (state, start, end, silent) => {
+    const count = state.tokens.length;
+    if (!parseHeading(state, start, end, silent)) return false;
+    const underline = state.line - 1;
+    if (state.parentType !== 'list' ||
+      !/^-[ \t]*$/u.test(state.src.slice(state.bMarks[underline] + state.tShift[underline], state.eMarks[underline]))) return true;
+    state.tokens.length = count;
+    state.line = start;
+    return false;
+  }, { alt: heading.alt });
+  return markdown;
+}
+const parser = createMarkdownParser();
 // 편집 가능한 주소는 %20과 국제화 도메인까지 원문 그대로 표시한다.
 // 링크 대상의 정규화·검증은 해석기의 기본 동작을 유지한다.
 parser.normalizeLinkText = text => text;
@@ -179,6 +197,11 @@ parser.block.ruler.at('fence', (state, startLine, endLine, silent) => {
   return true;
 }, { alt: fenceRule.alt });
 
+export interface InlineCodeRange extends Position {
+  bodyStart: number;
+  bodyEnd: number;
+}
+
 export interface MappedMarkdown {
   html: string;
   attribute: string;
@@ -188,7 +211,7 @@ export interface MappedMarkdown {
   blockBoundarySpans?: ReadonlySet<number>;
   checkboxSpans?: ReadonlyMap<number, { start: number; end: number; checked: boolean }>;
   codeRanges?: Array<{ start: number; end: number }>;
-  inlineCodeRanges?: Position[];
+  inlineCodeRanges?: InlineCodeRange[];
   fencedCodeBoundaries?: ReadonlyMap<number, -1 | 1>;
   hiddenHeadingMarkers?: Position[];
   disclosures?: Array<{ bodyStart: number; end: number; open: boolean }>;
@@ -222,7 +245,7 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
     });
   }
   const codeRanges: Array<{ start: number; end: number }> = [];
-  const inlineCodeRanges: Position[] = [];
+  const inlineCodeRanges: InlineCodeRange[] = [];
   const fencedCodeBoundaries = new Map<number, -1 | 1>();
   const hiddenHeadingMarkers: Position[] = [];
   let codeDepth = 0;
@@ -389,7 +412,10 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
 
     const start = inlineOffsets[inlineCode.start];
     const end = inlineOffsets[inlineCode.end - 1] + 1;
-    inlineCodeRanges.push({ start: originalOffsets[start], end: originalOffsets[end] });
+    inlineCodeRanges.push({
+      start: originalOffsets[start], end: originalOffsets[end],
+      bodyStart: originalOffsets[boundaries[0]], bodyEnd: originalOffsets[boundaries.at(-1)!]
+    });
     return `<code>${text}</code>`;
   };
   for (const type of ['text', 'text_special', 'code_inline']) renderer.rules[type] = textRule;
@@ -458,9 +484,25 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
   renderer.rules.table_close = (items, index, options) => renderer.renderToken(items, index, options)
     + (tableEnd === undefined ? '' : blockBoundary(tableEnd));
   let html = '';
+  const listItems: Array<{ level: number; nextLine: number; end: number }> = [];
   const blockquoteStack: Array<{ endLine: number; lastCoveredLine: number }> = [];
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
+    // 연속 줄과 목록을 끝낸 빈 줄도 각각 같은 원문 줄에 입력 위치를 둔다.
+    const item = listItems.at(-1);
+    if (item && (token.type === 'list_item_close' || token.level === item.level + 1 && token.map)) {
+      const limit = token.map?.[0] ?? item.end;
+      for (let line = item.nextLine; line < limit; line++) {
+        if (!/^[ \t]*$/u.test(lines[line])) continue;
+        const end = starts[line] + lines[line].length;
+        html += '<div>' + mapped('\u200b', [end, end]) + '</div>';
+      }
+      if (token.type === 'list_item_close') listItems.pop();
+      else if (token.map) item.nextLine = token.map[1];
+    }
+    if (token.type === 'list_item_open' && token.map) {
+      listItems.push({ level: token.level, nextLine: token.map[0] + 1, end: token.map[1] });
+    }
     if (token.type === 'blockquote_open' && token.map) {
       blockquoteStack.push({ endLine: token.map[1], lastCoveredLine: token.map[0] - 1 });
     } else if (token.map && blockquoteStack.length > 0) {
@@ -504,7 +546,10 @@ export function renderMappedMarkdown(source: string, environment: Record<string,
     } else if (renderer.rules[token.type]) html += renderer.rules[token.type](tokens, i, parser.options, environment, renderer);
     else {
       html += renderer.renderToken(tokens, i, parser.options);
-      if (token.type === 'list_item_open' && tokens[i + 1]?.type === 'list_item_close' && token.map) {
+      // 빈 글머리 아래에 자식 목록이나 문단이 남아 있으면 닫기 토큰이 바로 오지 않는다.
+      const next = tokens[i + 1];
+      if (token.type === 'list_item_open' && token.map &&
+        (next?.type === 'list_item_close' || next?.map && next.map[0] > token.map[0])) {
         const end = starts[token.map[0]] + (lines[token.map[0]] ?? '').length;
         html += mapped('\u200b', [end, end]);
       } else if (token.type === 'heading_open' && token.map && token.markup.startsWith('#')) {

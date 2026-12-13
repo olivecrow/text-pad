@@ -282,11 +282,55 @@ try {
   const tokenizer = await server.ssrLoadModule('/src/lib/render-tokenizer.ts');
   const markdownRich = await server.ssrLoadModule('/src/lib/markdown-rich-text.ts');
   const { MarkdownPresentationCache } = await server.ssrLoadModule('/src/lib/markdown-presentation.ts');
-  const { replaceMarkdownSelection, getMarkdownDeletionRange } = await server.ssrLoadModule('/src/lib/markdown-edit.ts');
+  const { deleteRenderedSelection, replaceMarkdownSelection, getMarkdownDeletionRange } = await server.ssrLoadModule('/src/lib/markdown-edit.ts');
   const { renderMappedMarkdown } = await server.ssrLoadModule('/src/lib/markdown-source-renderer.ts');
-  const { RenderTextIndex, getInlineEditIndex, getMarkdownEditIndex, withDisclosureState, renderedDeletion }
+  const { RenderTextIndex, getInlineEditIndex, getListBreakOffset, getMarkdownEditIndex, withDisclosureState, renderedDeletion }
     = await server.ssrLoadModule('/src/lib/render-edit-model.ts');
   const { selectionCaret, caretSelection } = await server.ssrLoadModule('/src/lib/editor-selection.ts');
+  // 드래그 양 끝이 숨긴 백틱의 안쪽에 있어도 코드 전체 삭제는 표식을 남기지 않는다.
+  for (const suffix of ['', ' **강조**', ' user@example.com']) {
+    for (const [ticks, body] of [['`', 'abc'], ['``', 'a`b']]) {
+      const source = '앞 ' + ticks + body + ticks + ' 뒤' + suffix;
+      const { regions, blocks } = new MarkdownPresentationCache().get(source, [0]);
+      const index = blocks.length ? getMarkdownEditIndex(blocks[0]) : getInlineEditIndex(source, true);
+      const erase = (start, end) => deleteRenderedSelection(source, { start, end }, regions, false,
+        () => ({ start: 0, end: source.length, index }));
+      const start = source.indexOf(body), end = start + body.length;
+      assert.deepEqual(erase(start, end), { content: '앞  뒤' + suffix, selection: { start: 2, end: 2 } });
+      assert.equal(erase(1, end + ticks.length + 1).content, '앞뒤' + suffix);
+      assert.equal(erase(start + 1, end - 1).content, source.replace(body, body[0] + body[2]));
+      assert.equal(erase(1, start + 1).content, '앞' + ticks + body.slice(1) + ticks + ' 뒤' + suffix);
+    }
+  }
+  for (const newline of ['\n', '\r\n']) {
+    const rich = ['1. user@example.com', '    ', '    ', '    - 하위', '2. 다음'].join(newline);
+    const index = new RenderTextIndex(renderMappedMarkdown(rich));
+    const blank = rich.indexOf(newline) + newline.length + 4;
+    for (const offset of [blank, blank + newline.length + 4]) assert.equal(index.boundary(offset), offset);
+    const pending = ['1. user@example.com', '    설명', '    - ', '2. 다음'].join(newline);
+    const position = pending.indexOf('- ') + 2;
+    assert.equal(new RenderTextIndex(renderMappedMarkdown(pending)).boundary(position), position);
+
+    // 닫는 서식이 빈 숫자 항목의 본문으로 넘어가면 이후 Enter마다 번호가 계속 생긴다.
+    for (const body of ['**하위**', '[하위](https://example.com)', '`하위`', '<b>하위</b>']) {
+      const source = ['- 상위', '    1. ' + body, '- 다음'].join(newline);
+      const { blocks } = new MarkdownPresentationCache().get(source, getSlowLineStarts(source));
+      const start = source.indexOf('    1.');
+      const end = source.indexOf(newline, start);
+      const region = blocks.length
+        ? { ...blocks[0], index: getMarkdownEditIndex(blocks[0]) }
+        : { start, end, index: getInlineEditIndex(source.slice(start, end), true) };
+      const caret = source.indexOf('하위') + 2;
+      assert.equal(getListBreakOffset(source, region, caret, end), end, body);
+      assert.equal(getListBreakOffset(source, region, caret - 1, end), caret - 1, body);
+    }
+    // 아래에 자식이 남아 있어도 새 번호, 복원한 상위 표식, 목록 종료 줄에 커서를 둔다.
+    for (const [prefix, child] of [['    2. ', '        - 자식'], ['- ', '    1. 다음'], ['', '- 다음']]) {
+      const before = ['- user@example.com', '    1. 첫째', prefix].join(newline);
+      const mapped = new RenderTextIndex(renderMappedMarkdown(before + newline + child));
+      assert.equal(mapped.boundary(before.length), before.length);
+    }
+  }
   {
     const backward = { start: 3, end: 6, direction: 'backward' };
     assert.deepEqual(selectionCaret(backward), { anchor: 6, head: 3 });
@@ -991,6 +1035,24 @@ try {
   assert.equal(listMarkers.getListMarkerBackspaceEdit('1. body', 4), null);
 
   // Ordered list sequence synchronization: marker creation/edit, indentation/outdentation, deletion, and merging.
+  for (const newline of ['\n', '\r\n']) {
+    const list = ['1. 첫째', '    ', '    ', '    - 하위', '      ', '2. 다음', '    ', '3. 끝', '', '4. 별개'].join(newline);
+    const first = listMarkers.getListMarkerAtStart(list);
+    const options = { tabSize: 4, isLineFencedCode: () => false };
+    const following = list.indexOf(newline) + newline.length;
+    const renumber = (input, extra) => listMarkers.renumberFollowingListMarkerSequence(input, following,
+      first, null, '2', { ...options, ...extra });
+    assert.equal(renumber(list), list.replace('2. 다음', '3. 다음').replace('3. 끝', '4. 끝'));
+    assert.equal(renumber(list, { operation: 'remove' }), list.replace('2. 다음', '1. 다음').replace('3. 끝', '2. 끝'));
+    assert.equal(renumber(list, { isLineFencedCode: start => start === following }), list);
+    assert.equal(listMarkers.findPreviousConnectedListMarker(list, list.indexOf('2. 다음'), 0)?.marker.label, '1');
+    const edited = '7' + list.slice(1);
+    assert.equal(listMarkers.syncOrderedListsAfterEdit(list, edited, { start: 1, end: 1 },
+      { change: textChanges.getTextChange(list, edited) }).content, edited.replace('2. 다음', '8. 다음').replace('3. 끝', '9. 끝'));
+    const nested = '    A. -';
+    assert.equal(listMarkers.getNestedMarkerReplacement(nested, listMarkers.getListMarkerAtStart(nested)), '    - ');
+    assert.equal(listMarkers.getNestedMarkerReplacement('    A. 본문 -', listMarkers.getListMarkerAtStart(nested)), null);
+  }
   {
     const beforeRestart = '1. aaaaa\n2. bbbbb\n\n1.\n3. ccccc\n4. ddddd';
     const afterRestart = '1. aaaaa\n2. bbbbb\n\n1. \n3. ccccc\n4. ddddd';
@@ -1789,6 +1851,43 @@ try {
 
   // 표시 여백은 원문 위치나 연속 줄 구조를 바꾸지 않고 줄바꿈 폭에만 반영한다.
   for (const newline of ['\n', '\r\n']) {
+    const mixed = ['1. 상위', '   ', '   ', '   - 하위', '     ', '   상위 본문', '', '   일반'].join(newline);
+    const cache = editorLayout.createEditorLineLayoutCache();
+    const measure = (content, change) => editorLayout.getEditorLineLayout(cache, {
+      ...modeOptions, content, wrapEnabled: true, change,
+      lineStartOffsets: offsets.createTextOffsetIndex(content).lineStartOffsets
+    });
+    const nested = measure(mixed);
+    assert.deepEqual(nested.listLayouts.map(line => line?.ownerLineIndex ?? null), [0, 0, 0, 3, 3, 0, null, null]);
+    assert.equal(nested.getListOwner(3).parent.marker.label, '1');
+    const changed = '9' + mixed.slice(1);
+    assert.equal(measure(changed, textChanges.getTextChange(mixed, changed)).getListOwner(5).marker.label, '9');
+
+    for (const indent of ['  ', '    ', '\t']) {
+      const base = ['- 상위', indent + '1. 하위', ''].join(newline);
+      const number = indent + '2. ';
+      for (const extra of ['', ' ', '\t  ']) {
+        const item = number + extra;
+        const withNumber = base + item;
+        const child = measure(withNumber).getListOwner(2);
+        const exit = listMarkers.getEmptyListExit(item, child, 4, () => null);
+        assert.equal(exit.replacement, '- ');
+        assert.equal(listMarkers.getEmptyListExit(item + '내용', child, 4, () => null), null);
+        const promoted = base + exit.replacement;
+        const parent = measure(promoted, textChanges.getTextChange(withNumber, promoted)).getListOwner(2);
+        assert.equal(listMarkers.getEmptyListExit(exit.replacement, parent, 4, () => null).replacement, '');
+        assert.equal(measure(base, textChanges.getTextChange(promoted, base)).getListOwner(2), null);
+      }
+    }
+
+    const fences = editorLayout.createFencedCodeBlockCache();
+    const ranges = (source, change) => editorLayout.getFencedCodeBlockRanges(fences, source,
+      offsets.createTextOffsetIndex(source).lineStartOffsets, change);
+    const open = ['  ````js', 'code', '  ```'].join(newline);
+    assert.equal(ranges(open)[0].closingLineIndex, undefined);
+    const closed = open + '`';
+    assert.equal(ranges(closed, textChanges.getTextChange(open, closed))[0].closingLineIndex, 2);
+    assert.equal(ranges('``` inline ```').length, 0);
     const insetContent = ['1. abcdef', '   abcdef', 'ordinary'].join(newline);
     const insetIndex = offsets.createTextOffsetIndex(insetContent);
     const insetLayout = editorLayout.getEditorLineLayout(editorLayout.createEditorLineLayoutCache(), {

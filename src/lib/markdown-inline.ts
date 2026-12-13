@@ -8,7 +8,7 @@ const formats: Record<string, Token['type']> = { em: 'emphasis', strong: 'strong
 
 export function getMarkdownInlineSpans(source: string): Map<number, { token: Token; end: number }> {
   const spans = new Map<number, { token: Token; end: number }>();
-  if (!/[*_~]/u.test(source)) return spans;
+  if (!/[*_~]|``/u.test(source)) return spans;
   const parsed: MarkdownToken[] = [];
   markdown.inline.parse(source, markdown, {}, parsed);
   const stack: Array<{ token: Token; start: number }> = [];
@@ -40,10 +40,12 @@ export function getMarkdownInlineSpans(source: string): Map<number, { token: Tok
       do { closing = runs.exec(source); } while (closing && closing[0].length !== part.markup.length);
       if (!closing) return new Map();
       cursor = runs.lastIndex;
+      const body = source.slice(start + part.markup.length, closing.index);
+      const hiddenSyntax = /\S/u.test(body);
       append({ type: 'code', children: [
-        { type: 'text', text: part.markup, hiddenSyntax: true },
-        { type: 'text', text: source.slice(start + part.markup.length, closing.index) },
-        { type: 'text', text: part.markup, hiddenSyntax: true }
+        { type: 'text', text: part.markup, hiddenSyntax },
+        { type: 'text', text: body },
+        { type: 'text', text: part.markup, hiddenSyntax }
       ] }, start);
     } else if (part.type === 'text_special') {
       cursor += part.markup.length;

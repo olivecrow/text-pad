@@ -174,7 +174,7 @@ export function getListMarkerForIndentLevel(
   return formatListMarker(getInitialLabel(style.kind), style.separator, spacing);
 }
 
-function getTextColumns(text: string, startColumn = 0, tabSize = 4): number {
+export function getTextColumns(text: string, startColumn = 0, tabSize = 4): number {
   const safeTabSize = Math.max(1, Math.floor(tabSize));
   let columns = Math.max(0, Math.floor(startColumn));
 
@@ -379,8 +379,61 @@ function getLeadingWhitespace(text: string): string {
   return text.match(/^[ \t]*/)?.[0] ?? '';
 }
 
-function isBlankLine(text: string): boolean {
-  return /^[ \t]*$/.test(text);
+// 공백만 있는 줄도 들여쓰기가 더 깊으면 앞 항목의 내용이다.
+// 같은 깊이 또는 더 얕은 일반 줄은 각 순번 탐색에서 깊이를 비교할 때 끝낸다.
+function isListBoundary(text: string, fenced = false): boolean {
+  return text.length === 0 || fenced;
+}
+
+export interface ListOwner {
+  marker: ListMarker;
+  lineIndex: number;
+  columns: number;
+  parent: ListOwner | null;
+}
+
+/** 줄의 첫 표식을 우선하고, 연속 줄은 본문 위치가 맞는 가장 가까운 상위 항목으로 돌아간다. */
+export function resolveListLine(
+  text: string,
+  lineIndex: number,
+  previous: ListOwner | null,
+  tabSize: number,
+  continuationIndent: (marker: ListMarker) => string
+): { owner: ListOwner; prefixLength: number } | null {
+  if (isListBoundary(text)) return null;
+  const marker = getListMarkerAtStart(text);
+  if (!marker && !previous) return null;
+  const leading = marker?.indent ?? getLeadingWhitespace(text);
+  const columns = getTextColumns(leading, 0, tabSize);
+  let owner = previous;
+  while (owner && owner.columns >= columns) {
+    // 같은 폭이어도 탭과 공백이 서로 다른 줄은 기존 항목의 구조 공백을 이어받지 않는다.
+    if (!marker && owner.columns === columns && leading !== owner.marker.indent) return null;
+    owner = owner.parent;
+  }
+  if (marker) {
+    return { owner: { marker, lineIndex, columns, parent: owner }, prefixLength: getListMarkerBodyStart(marker) };
+  }
+  while (owner) {
+    const indent = continuationIndent(owner.marker);
+    if (indent && (leading === indent || owner === previous && leading.startsWith(indent))) {
+      return { owner, prefixLength: indent.length };
+    }
+    // 다른 글꼴에서 저장한 표준 공백 들여쓰기도 같은 본문으로 읽는다.
+    const sourceIndent = getListContinuationIndent(owner.marker, tabSize);
+    if (leading === sourceIndent) return { owner, prefixLength: sourceIndent.length };
+    owner = owner.parent;
+  }
+  return null;
+}
+
+/** 빈 하위 표식 뒤에 다른 계열을 명시적으로 완성한 경우에만 표식을 바꾼다. */
+export function getNestedMarkerReplacement(line: string, marker: ListMarker): string | null {
+  const body = line.slice(getListMarkerBodyStart(marker));
+  const typed = getListMarkerAtStart(body + ' ');
+  if (!typed || typed.indent || typed.marker.length !== body.length + 1) return null;
+  if ((typed.separator === 'unordered') === (marker.separator === 'unordered')) return null;
+  return marker.indent + typed.marker;
 }
 
 function getLineStartOffset(text: string, offset: number): number {
@@ -421,14 +474,14 @@ function extractLocalLineBlock(
 
   while (blockStart > 0) {
     const previous = getPreviousLineBounds(text, blockStart);
-    if (!previous || isBlankLine(text.slice(previous.start, previous.end))) break;
+    if (!previous || previous.start === previous.end) break;
     blockStart = previous.start;
   }
 
   let nextStart = getNextLineStartOffset(text, blockEnd);
   while (nextStart !== null) {
     const nextEnd = getLineEndOffset(text, nextStart);
-    if (isBlankLine(text.slice(nextStart, nextEnd))) break;
+    if (nextStart === nextEnd) break;
     blockEnd = nextEnd;
     nextStart = getNextLineStartOffset(text, blockEnd);
   }
@@ -473,7 +526,7 @@ function findPreviousOrderedSiblingInBlock(
 ): { index: number; marker: ListMarker } | null {
   for (let i = fromIndex; i >= 0; i -= 1) {
     const line = lines[i];
-    if (isBlankLine(line.text)) return null;
+    if (isListBoundary(line.text, line.isFencedCode)) return null;
     const marker = getLineMarker(line);
     const indentColumns = getLineIndentColumns(line.text, marker, tabSize);
     if (indentColumns < targetIndentColumns) return null;
@@ -495,7 +548,7 @@ function findNextOrderedSiblingInBlock(
 ): { index: number; marker: ListMarker } | null {
   for (let i = fromIndex; i < lines.length; i += 1) {
     const line = lines[i];
-    if (isBlankLine(line.text)) return null;
+    if (isListBoundary(line.text, line.isFencedCode)) return null;
     const marker = getLineMarker(line);
     const indentColumns = getLineIndentColumns(line.text, marker, tabSize);
     if (indentColumns < targetIndentColumns) return null;
@@ -561,7 +614,7 @@ function renumberSequenceInBlock(lines: TextLineSlice[], options: RenumberBlockS
 
   for (let i = options.startIndex; i < lines.length; i += 1) {
     const line = lines[i];
-    if (isBlankLine(line.text)) break;
+    if (isListBoundary(line.text, line.isFencedCode)) break;
 
     const marker = getLineMarker(line);
     const indentColumns = getLineIndentColumns(line.text, marker, options.tabSize);
@@ -644,10 +697,8 @@ export function findPreviousConnectedListMarker(
   let previous = getPreviousLineBounds(text, lineStart);
   while (previous) {
     const lineText = text.slice(previous.start, previous.end);
-    if (isBlankLine(lineText)) return null;
-
-    const fenced = options.isLineFencedCode?.(previous.start) ?? false;
-    const marker = fenced ? null : getListMarkerAtStart(lineText);
+    if (isListBoundary(lineText, options.isLineFencedCode?.(previous.start))) return null;
+    const marker = getListMarkerAtStart(lineText);
     const indentColumns = getLineIndentColumns(lineText, marker, tabSize);
     if (indentColumns < targetIndentColumns) return null;
     if (indentColumns > targetIndentColumns) {
@@ -669,15 +720,19 @@ export function renumberFollowingListMarkerSequence(
   currentMarker: ListMarker,
   previousLabel: string | null,
   insertedLabel: string,
-  tabSize = 4,
-  operation: 'insert' | 'remove' = 'insert',
-  firstNewLabelOverride?: string
+  options: {
+    tabSize: number;
+    isLineFencedCode: (lineStart: number) => boolean;
+    operation?: 'insert' | 'remove';
+    firstNewLabelOverride?: string;
+  }
 ): string {
+  const { tabSize, isLineFencedCode, operation, firstNewLabelOverride } = options;
   if (firstLineStart < 0 || firstLineStart >= text.length) return text;
   if (currentMarker.separator === 'unordered') return text;
 
   const targetIndentColumns = getTextColumns(currentMarker.indent, 0, tabSize);
-  const block = extractLocalLineBlock(text, firstLineStart, firstLineStart);
+  const block = extractLocalLineBlock(text, firstLineStart, firstLineStart, isLineFencedCode);
   const startIndex = block.lines.findIndex((line) => line.start === firstLineStart);
   if (startIndex === -1) return text;
 
@@ -821,7 +876,7 @@ export function indentRenderLines(
           let canSearchAfterSelection = true;
           for (let j = i + 1; j <= selEndIdx; j += 1) {
             const pendingLine = block.lines[j];
-            if (isBlankLine(pendingLine.text)) {
+            if (isListBoundary(pendingLine.text, pendingLine.isFencedCode)) {
               canSearchAfterSelection = false;
               break;
             }
@@ -945,7 +1000,7 @@ export function indentRenderLines(
     let boundaryIndex = -1;
     for (let i = firstFollow.index - 1; i >= 0; i -= 1) {
       const line = block.lines[i];
-      if (isBlankLine(line.text)) {
+      if (isListBoundary(line.text, line.isFencedCode)) {
         boundaryIndex = i;
         break;
       }
@@ -1069,6 +1124,9 @@ export function syncOrderedListsAfterEdit(
     const orderedBefore = beforeMarker && beforeMarker.separator !== 'unordered' ? beforeMarker : null;
     const orderedAfter = afterMarker && afterMarker.separator !== 'unordered' ? afterMarker : null;
 
+    if (!orderedBefore && !orderedAfter) return null;
+    if (orderedBefore && orderedAfter && orderedBefore.indent === orderedAfter.indent
+      && orderedBefore.label === orderedAfter.label && orderedBefore.separator === orderedAfter.separator) return null;
     const block = extractLocalLineBlock(afterContent, lineStart, afterLineEnd, options.isLineFencedCode);
     const editedIdx = block.lines.findIndex((line) => line.start === lineStart);
     if (editedIdx === -1) return null;
@@ -1076,15 +1134,7 @@ export function syncOrderedListsAfterEdit(
     let changed = false;
 
     // 순서 있는 글머리가 새로 완성되었거나 번호·구분자·들여쓰기가 바뀐 경우
-    if (
-      orderedAfter
-      && (
-        !orderedBefore
-        || orderedBefore.indent !== orderedAfter.indent
-        || orderedBefore.label !== orderedAfter.label
-        || orderedBefore.separator !== orderedAfter.separator
-      )
-    ) {
+    if (orderedAfter) {
       const targetIndentColumns = getTextColumns(orderedAfter.indent, 0, tabSize);
       const kind = inferOrderedKindInBlock(block.lines, editedIdx, orderedAfter, tabSize);
       const firstNewLabel = kind ? getNextLabelForKind(orderedAfter.label, kind) : null;
@@ -1283,7 +1333,7 @@ export function syncOrderedListsAfterEdit(
       if (lowerMarker && lowerMarker.separator !== 'unordered') {
         const lowerColumns = getTextColumns(lowerMarker.indent, 0, tabSize);
         const hadSeparatorLine = removedLines.some((line) => {
-          if (isBlankLine(line.text)) return true;
+          if (isListBoundary(line.text)) return true;
           const col = getLineIndentColumns(line.text, line.marker, tabSize);
           return col < lowerColumns || (col === lowerColumns && (!line.marker || line.marker.separator !== lowerMarker.separator));
         });
@@ -1329,6 +1379,33 @@ export interface ListMarkerBackspaceEdit {
 
 export function getListMarkerBodyStart(marker: ListMarker): number {
   return marker.indent.length + marker.marker.length;
+}
+
+export interface EmptyListExit {
+  replacement: string;
+  promoted: { marker: ListMarker; previousLabel: string | null; nextLabel: string } | null;
+}
+
+/** 본문에 공백과 탭만 남았으면 자식의 기호와 관계없이 바로 위 단계의 형식을 복원한다. */
+export function getEmptyListExit(
+  line: string,
+  owner: ListOwner,
+  indentWidth: number,
+  previousLabelFor: (parent: ListOwner) => string | null
+): EmptyListExit | null {
+  if (!/^[ \t]*$/u.test(line.slice(getListMarkerBodyStart(owner.marker)))) return null;
+  const { parent } = owner;
+  if (parent) {
+    const marker = parent.marker;
+    const previousLabel = marker.separator === 'unordered' ? null : previousLabelFor(parent);
+    const nextLabel = getNextListMarkerLabel(marker.label, previousLabel);
+    if (nextLabel) return {
+      replacement: marker.indent + formatListMarker(nextLabel, marker.separator, marker.spacing),
+      promoted: { marker, previousLabel, nextLabel }
+    };
+  }
+  const indent = owner.marker.indent;
+  return { replacement: indent.slice(getOutdentCount(indent, indentWidth)), promoted: null };
 }
 
 export function getListMarkerBackspaceEdit(

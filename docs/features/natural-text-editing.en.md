@@ -156,7 +156,9 @@ The behavioral contract is:
 - When typing a single quote `'` immediately after a Unicode letter, combining mark, or number, neither automatic pair creation nor closing-quote skipping applies, regardless of the text to the right. Default input inserts just one quote. For example, typing `'` at `don|` produces `don'|`; `п|` and `2024|` also receive just one quote. This uses the existing ordinary-input Undo path.
 - If the character at the caret is the same closing bracket, quote, or backtick that the user types and its pair is confirmed on the same source line, leave the source unchanged and move the caret past it. Typing `"` twice therefore leaves only `""` with the caret after the closing quote. Do not skip an unmatched quote on the right when entering a new opening quote.
 - If a quote or backtick remains open on the same source line, typing that character inserts only one closing character. Display wrapping does not split the source line; quotes on another source line do not affect the decision.
-- When three backticks are typed after optional indentation at the start of a line and the right-side context allows a new automatic pair, the third input expands them into an opening fence, an empty code line, a closing fence, and a following line with the same indentation, while leaving the caret inside the empty code line. Preserve the existing newline convention and indentation.
+- Expand the third backtick after optional indentation at the start of a line only outside a code block. When the right-side context allows a new automatic pair, insert an opening fence, an empty code line, a closing fence, and a following line with the same indentation. Leave the caret inside the empty code line and preserve the newline convention and indentation.
+- Inside an open block, enter leading backticks one at a time. A line containing only whitespace and a run of at least as many backticks as the opener closes the existing block. For example, after a three-backtick opener, typing once after two closing backticks leaves just three on that line.
+- Deleting or cutting all visible text of an inline code span also removes both hidden backtick runs. This includes selections extending into surrounding text and backward drags. Partial deletion preserves the pair. For example, deleting all of `abc` in ``앞 `abc` 뒤`` leaves `앞  뒤`, while deleting only `b` leaves ``앞 `ac` 뒤``. One Undo restores the source and selection direction.
 - With an active selection, the current implementation does not wrap the selection and instead uses default input behavior. Selection wrapping requires a separate behavioral contract and validation before it can be added.
 - Pressing Backspace between an empty automatic pair removes both the opening and closing characters.
 - Inside rich formatting such as HTML or blockquotes, handle empty automatic pair deletion before deleting a general displayed character.
@@ -292,6 +294,10 @@ Treat Tab as a command that makes the current line structurally deeper, not as a
 
 ### Recognition
 
+- A deeper item can use a different marker family. An explicit leading marker takes precedence over a continuation. After `1. 상위`, press `Shift+Enter` and type `- 하위`. The next `Enter` continues with `- `, and another on the empty item returns to `2. `.
+- Typing a marker of the other family and a space in the empty body of a nested item replaces the existing marker. For example, a space after `    A. -` produces `    - `. Leave existing body text and pasted text unchanged.
+- In this section, a blank line that breaks a list has zero source characters. Lines containing only the body indentation from `Shift+Enter` still belong to the item, even when repeated. After a nested list, returning to the parent body indentation resumes the parent's continuation for both display and editing.
+
 A list marker starts after the line's leading whitespace and must be followed by at least one space or tab.
 
 The current recognized forms are:
@@ -338,9 +344,9 @@ From depth 9 onward, repeat decimal and lowercase Latin markers as a pair while 
 3. Parentheses: `(1) `, `(a) `
 4. Return to the period
 
-Unordered markers remain separate from ordered markers and cycle by depth in this order: `- `, `* `, `+ `, `• `. Return to `- ` at depth 4.
+Default unordered markers cycle by depth through `- `, `* `, `+ `, and `• `. Return to `- ` at depth 4.
 
-When tabs and spaces are mixed, calculate visual indentation using four-column tab stops. For unordered markers, the target depth after the move takes precedence over the marker's previous symbol.
+When tabs and spaces are mixed, use the next tab stop at the configured tab width for display, item ownership, and numbering. For unordered markers, the target depth after the move takes precedence over the marker's previous symbol.
 
 When ordered list lines are indented or outdented with `Tab` or `Shift+Tab`, keep connected numbering synchronized with the moved lines:
 
@@ -371,7 +377,8 @@ Pressing `Shift+Tab` on the same line restores `1. aaaaa`, `2. bbbbb`, `3. ccccc
 ### Create the next item with Enter
 
 - Apply automatic continuation only when the selection is collapsed and the caret is after the complete list marker.
-- When the current line is an empty item containing only leading indentation and a list marker, with the caret at the line end, plain `Enter` does not insert a newline. A nested item moves to the nearest parent item's indentation, or loses one indentation level when no parent is found. A top-level item becomes an empty ordinary line by removing its marker and following whitespace.
+- When the body after a marker is empty or contains only spaces and tabs, plain `Enter` anywhere in the body moves up one level on the same line. A nested item moves to the nearest parent item's indentation, or loses one indentation level when no parent is found. A top-level item becomes an empty ordinary line by removing its marker and following whitespace.
+- At the end of `1. 하위` indented under `- 상위`, press `Enter` to create `2. `. Press it again on the empty item to change that same line to `- `, then once more to make it an ordinary line. Keep the caret on this line even when more items follow.
 - When a parent marker exists, use its indentation, style, and following whitespace on the same line, with the caret after the marker. Use the next number for an ordered parent marker or the parent's symbol for an unordered marker, regardless of the child item's marker type. Skip deeper items and continuation lines. Stop at a blank line, an ordinary paragraph at the same or shallower depth, or a shallower item.
 - Repeated plain `Enter` on the empty item removes one level at a time on the same line. If no parent marker or safe next label exists, keep only the reduced indentation. Removing a top-level marker renumbers consecutive following items at that depth; restoring an earlier parent depth renumbers following items at the parent depth while restarting remaining consecutive child items under the new parent from their style's initial label. `Shift+Enter` still creates a marker-free continuation line.
 - Preserve the current indentation, delimiter, and first structural space or tab following the marker.
@@ -381,9 +388,9 @@ Pressing `Shift+Tab` on the same line restores `1. aaaaa`, `2. bbbbb`, `3. ccccc
 - For an unordered list, reuse the current symbol for the next item at the same depth.
 - A single-letter marker can be ambiguous between a Roman numeral and a Latin letter. First skip deeper child items and continuation lines to inspect the preceding connected sibling with the same indentation and delimiter; when there is no preceding clue, treat `I` and `i` as the start of a Roman sequence and other single letters as alphabetic.
 - If the next marker cannot be calculated safely, do not guess or rewrite source text; fall back to the default Enter behavior.
-- If body text exists after the caret, split the line and move that text after the new marker.
+- If body text exists after the caret, split the line and move that text after the new marker. At the end of the displayed body, `Enter` and `Shift+Enter` keep hidden closing markup for emphasis, links, and inline code on the original line.
 - When continuous following ordered items use the same indentation depth and delimiter, increment each of their markers by one. Continue looking for the next item at the same depth across deeper child items and `Shift+Enter` continuation lines without changing those intervening lines.
-- End the automatic-sequence range at a blank line, an ordinary paragraph at the same or shallower depth, a different delimiter or unordered symbol at the same depth, or an already broken sequence. Do not rewrite source text beyond that boundary.
+- End the automatic-sequence range at a completely empty line, a code block, an ordinary paragraph at the same or shallower depth, a different delimiter or unordered symbol at the same depth, or an already broken sequence. Do not rewrite source text beyond that boundary.
 - Preserve the document's newline style: use Windows CRLF in a CRLF document and Unix LF in an LF document.
 
 Example:
@@ -689,7 +696,7 @@ Each editing-assistance command registers a unique identifier and a non-duplicat
 16. Join an otherwise empty automatically indented line on Backspace
 17. Indent or outdent lines with Tab or Shift+Tab
 18. Delete leading indentation with Backspace
-19. Apply a Markdown heading or replace its existing level when confirmed by Space
+19. Replace an empty nested item's marker or apply or change a Markdown heading when confirmed by Space
 20. Apply a context-aware substitution confirmed by Space
 21. Insert an automatic pair, skip over a matching closing character, or expand the third backtick into a code block
 22. Fall back to default `textarea` input when none of the conditions match

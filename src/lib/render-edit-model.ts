@@ -1,6 +1,6 @@
 import type { EditorSelection } from './editor-selection';
 import type { MarkdownRichBlock } from './markdown-rich-text';
-import { renderMappedMarkdown, type MappedMarkdown } from './markdown-source-renderer';
+import { renderMappedMarkdown, type InlineCodeRange, type MappedMarkdown } from './markdown-source-renderer';
 import { tokenizeLine, type Token } from './render-tokenizer';
 import { adjacentTextOffset } from './multi-caret';
 import { lowerBound } from './editor-navigation';
@@ -66,6 +66,15 @@ export class RenderTextIndex {
 
 export interface RenderEditRegion { start: number; end: number; index: RenderTextIndex }
 
+/** 표시 본문 끝에서 목록을 나눌 때 닫는 서식은 원래 항목에 남긴다. */
+export function getListBreakOffset(content: string, region: RenderEditRegion | null, caret: number, lineEnd: number): number {
+  if (!region || caret >= lineEnd || lineEnd > region.end) return caret;
+  const next = region.index.deletion(caret - region.start, 1);
+  const nextStart = next ? Math.min(region.start + next.start, lineEnd) : lineEnd;
+  // 뒤에 실제 본문이 있으면 그 본문 앞의 여는 서식을 넘어가지 않는다.
+  return nextStart > caret && /^[ \t]*$/u.test(content.slice(nextStart, lineEnd)) ? nextStart : caret;
+}
+
 /** 키보드·메뉴·다중 캐럿이 공유하는 문자 삭제. 숨긴 구문 대신 원문 줄바꿈을 합친다. */
 export function renderedDeletion(content: string, region: RenderEditRegion, offset: number,
   direction: -1 | 1): EditorSelection {
@@ -122,12 +131,12 @@ export function withDisclosureState(index: RenderTextIndex, state: readonly bool
 // 일반 강조 줄은 실제 토큰과 같은 문법만 숨긴다. 문단 해석기의 공백 정규화를 적용하지 않는다.
 const inlineIndexes = new Map<string, RenderTextIndex>();
 let inlineCacheCharacters = 0;
-export function getInlineEditIndex(source: string, hideHeadingMarkers: boolean): RenderTextIndex {
-  const key = `${hideHeadingMarkers ? 1 : 0}:${source}`;
+export function getInlineEditIndex(source: string, hideHeadingMarkers: boolean, markdown = true): RenderTextIndex {
+  const key = `${markdown ? `md-${hideHeadingMarkers}` : 'plain'}:${source}`;
   const cached = inlineIndexes.get(key);
   if (cached) return cached;
   const maps: number[][] = [], texts: string[] = [];
-  const inlineCodeRanges: EditorSelection[] = [];
+  const inlineCodeRanges: InlineCodeRange[] = [];
   const hiddenHeadingMarkers: EditorSelection[] = [];
   let offset = 0;
   function visit(tokens: Token[]) {
@@ -136,7 +145,11 @@ export function getInlineEditIndex(source: string, hideHeadingMarkers: boolean):
         const start = offset;
         visit(token.children);
         if (token.type === 'code' && token.children[0]?.hiddenSyntax && token.children.at(-1)?.hiddenSyntax) {
-          inlineCodeRanges.push({ start, end: offset });
+          inlineCodeRanges.push({
+            start, end: offset,
+            bodyStart: start + token.children[0].text!.length,
+            bodyEnd: offset - token.children.at(-1)!.text!.length
+          });
         }
       } else {
         const text = token.text ?? '';
@@ -149,7 +162,7 @@ export function getInlineEditIndex(source: string, hideHeadingMarkers: boolean):
       }
     }
   }
-  visit(tokenizeLine(source, { markdown: { hideHeadingMarkers }, suppressCodeFence: true }));
+  visit(tokenizeLine(source, { markdown: markdown ? { hideHeadingMarkers } : undefined, suppressCodeFence: true }));
   const index = new RenderTextIndex({ maps, texts, inlineCodeRanges, hiddenHeadingMarkers });
   // 긴 줄 편집 이력을 256개씩 붙잡지 않는다. 큰 단일 줄은 마지막 인덱스만 재사용한다.
   while (inlineIndexes.size && (inlineIndexes.size >= 256 || inlineCacheCharacters + key.length > 256 * 1024)) {
