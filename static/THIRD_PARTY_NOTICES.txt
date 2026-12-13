@@ -50,7 +50,7 @@ License text 3: LICENSE
 
 ================================================================================
 
-@nodable/entities 3.0.0 (npm)
+@nodable/entities 3.1.0 (npm)
 License: MIT
 Source: https://github.com/nodable/val-parsers
 License text: no package-local license file was found; consult the source above.
@@ -502,7 +502,7 @@ License text 53: LICENSE
 
 ================================================================================
 
-dompurify 3.4.17 (npm)
+dompurify 3.5.1 (npm)
 License: (MPL-2.0 OR Apache-2.0)
 Source: https://github.com/cure53/DOMPurify
 License text 54: LICENSE
@@ -601,14 +601,14 @@ License text 60: LICENSE
 
 ================================================================================
 
-fast-xml-builder 1.3.0 (npm)
+fast-xml-builder 1.3.2 (npm)
 License: MIT
 Source: https://github.com/NaturalIntelligence/fast-xml-builder
 License text 17: LICENSE
 
 ================================================================================
 
-fast-xml-parser 5.10.1 (npm)
+fast-xml-parser 5.12.1 (npm)
 License: MIT
 Source: https://github.com/NaturalIntelligence/fast-xml-parser
 License text 61: LICENSE
@@ -967,7 +967,7 @@ License text: no package-local license file was found; consult the source above.
 
 ================================================================================
 
-is-unsafe 2.0.0 (npm)
+is-unsafe 2.0.3 (npm)
 License: MIT
 Source: https://github.com/NaturalIntelligence/is-unsafe
 License text 17: LICENSE
@@ -1667,7 +1667,7 @@ License text 155: LICENSE-MIT
 
 ================================================================================
 
-strnum 2.4.1 (npm)
+strnum 2.5.1 (npm)
 License: MIT
 Source: https://github.com/NaturalIntelligence/strnum
 License text 156: LICENSE
@@ -2420,7 +2420,7 @@ License text 194: LICENSE.spdx
 
 ================================================================================
 
-xml-naming 0.3.0 (npm)
+xml-naming 0.3.1 (npm)
 License: MIT
 Source: https://github.com/NaturalIntelligence/xml-naming
 License text 17: LICENSE
