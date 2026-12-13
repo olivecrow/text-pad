@@ -183,6 +183,7 @@ export function renderMarkdownRichText(source: string, environment: Record<strin
     ADD_ATTR: mapped ? [mapped.attribute] : [],
     RETURN_DOM_FRAGMENT: true
   });
+  if (!fragment) return markdown.utils.escapeHtml(source);
   for (const element of fragment.querySelectorAll('*')) {
     if (mapped && element.hasAttribute(mapped.attribute)) {
       const spanIndex = Number(element.getAttribute(mapped.attribute));
