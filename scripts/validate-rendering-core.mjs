@@ -108,12 +108,44 @@ try {
     { text: ' next word', protect: false }
   ]);
   assert.deepEqual(search.findDocumentMatches('Ouroboros\r\n**ouroboros**', 'ouroboros'), [
+    { start: 13, end: 22 }
+  ]);
+  assert.deepEqual(search.findDocumentMatches('Ouroboros\r\n**ouroboros**', 'ouroboros', { caseSensitive: false }), [
     { start: 0, end: 9 }, { start: 13, end: 22 }
   ]);
   assert.deepEqual(search.findDocumentMatches('a.* aXx a.*', 'a.*'), [{ start: 0, end: 3 }, { start: 8, end: 11 }]);
-  assert.deepEqual(search.findDocumentMatches('İ 😀 TEST test', 'test'), [{ start: 5, end: 9 }, { start: 10, end: 14 }]);
+  assert.deepEqual(search.findDocumentMatches('İ 😀 TEST test', 'test'), [{ start: 10, end: 14 }]);
+  assert.deepEqual(search.findDocumentMatches('İ 😀 TEST test', 'test', { caseSensitive: false }), [
+    { start: 5, end: 9 }, { start: 10, end: 14 }
+  ]);
   assert.deepEqual(search.findDocumentMatches('aaaa', 'aa'), [{ start: 0, end: 2 }, { start: 2, end: 4 }]);
   assert.deepEqual(search.findDocumentMatches('hello', ''), []);
+  assert.deepEqual(
+    search.replaceAllDocumentMatches('Alpha alpha ALPHA', [{ start: 6, end: 11 }], '$&_$$_$1', 0),
+    { content: 'Alpha $&_$$_$1 ALPHA', replacedCount: 1, targetStart: 6, targetEnd: 14 }
+  );
+  assert.deepEqual(
+    search.replaceAllDocumentMatches('aa-aa-aa', [{ start: 0, end: 2 }, { start: 3, end: 5 }, { start: 6, end: 8 }], '', 1),
+    { content: '--', replacedCount: 3, targetStart: 1, targetEnd: 1 }
+  );
+  assert.deepEqual(
+    search.replaceAllDocumentMatches('unchanged', [], 'x', 0),
+    { content: 'unchanged', replacedCount: 0, targetStart: 0, targetEnd: 0 }
+  );
+  assert.deepEqual(
+    search.buildSearchScrollbarMarkers([
+      { ratio: 0.9, active: false },
+      { ratio: 0.1, active: false },
+      { ratio: 0.105, active: true },
+      { ratio: 0.5, active: false }
+    ], 103, 3),
+    [
+      { top: 50, active: false },
+      { top: 90, active: false },
+      { top: 11, active: true }
+    ]
+  );
+  assert.deepEqual(search.buildSearchScrollbarMarkers([{ ratio: 0.5, active: true }], 0, 3), []);
   assert.equal(search.findMatchFromOffset([{ start: 2 }, { start: 8 }, { start: 12 }], 8), 1);
   assert.equal(search.findMatchFromOffset([{ start: 2 }, { start: 8 }, { start: 12 }], 13), 3);
   assert.deepEqual(search.clipSearchRect({ left: 5, top: 5, width: 20, height: 20 },

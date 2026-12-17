@@ -91,8 +91,22 @@
   import AboutDialog from "$lib/AboutDialog.svelte";
   import EditorMenuBar from "$lib/EditorMenuBar.svelte";
   import DocumentSearch from '$lib/DocumentSearch.svelte';
-  import { findDocumentMatches, findMatchFromOffset, clipSearchRect, getSearchClipRect, measureTextareaMatches, getDelimitedSearchCells, getSearchRangeRects,
-    type SearchMatch, type SearchRect } from '$lib/document-search';
+  import {
+    findDocumentMatches,
+    findMatchFromOffset,
+    replaceAllDocumentMatches,
+    buildSearchScrollbarMarkers,
+    measureTextareaMatchCenters,
+    clipSearchRect,
+    getSearchClipRect,
+    measureTextareaMatches,
+    getDelimitedSearchCells,
+    getSearchRangeRects,
+    type SearchMatch,
+    type SearchRect,
+    type SearchScrollbarMarker,
+    type SearchScrollbarTrack
+  } from '$lib/document-search';
   import SettingsWindow from "$lib/SettingsWindow.svelte";
   import {
     getLanguageNativeName,
@@ -566,13 +580,31 @@
     && !!CSS.highlights;
   let renderedHighlightFrame: number | null = null;
   let renderedSelectionDecorations = $state<Array<{left: number; top: number; width: number; height: number}>>([]);
-  let searchPanel = $state<{ focus: () => void }>();
+  let searchPanel = $state<{
+    focus: () => void;
+    isReplacePopupOpen: () => boolean;
+    closeReplacePopup: (restoreFocus?: boolean) => void;
+  }>();
   let isSearchOpen = $state(false);
   let searchQuery = $state('');
+  let searchCaseSensitive = $state(true);
   let searchOffset = $state(0);
   let searchHiddenMatch = $state(false);
   let searchDecorations = $state<Array<SearchRect & { start: number; active: boolean }>>([]);
-  let searchMatches = $derived(isSearchOpen ? findDocumentMatches(fileContent, searchQuery) : []);
+  let searchScrollbarTrack = $state<SearchScrollbarTrack | null>(null);
+  let searchScrollbarMarkers = $state<SearchScrollbarMarker[]>([]);
+  let editorAreaEl = $state<HTMLElement | null>(null);
+  let sourceScrollbarCentersCache: {
+    content: string;
+    query: string;
+    caseSensitive: boolean;
+    clientWidth: number;
+    fontSize: number;
+    tabSize: number;
+    centers: number[];
+    scrollHeight: number;
+  } | null = null;
+  let searchMatches = $derived(isSearchOpen ? findDocumentMatches(fileContent, searchQuery, { caseSensitive: searchCaseSensitive }) : []);
   let searchIndex = $derived(searchMatches.length ? findMatchFromOffset(searchMatches, searchOffset) % searchMatches.length : -1);
   let currentSearchMatch = $derived(searchMatches[searchIndex]);
   let searchRevealGeneration = 0;
@@ -1874,6 +1906,7 @@
   // body 클래스 업데이트
   $effect(() => {
     if (isBrowser) {
+      document.documentElement.style.colorScheme = currentTheme;
       if (currentTheme === 'dark') {
         document.body.classList.add('theme-dark');
         document.body.classList.remove('theme-light');
@@ -3622,10 +3655,35 @@
   }
 
   function closeDocumentSearch() {
+    searchPanel?.closeReplacePopup(false);
     isSearchOpen = false;
     searchRevealGeneration++;
     searchDecorations = [];
+    searchScrollbarTrack = null;
+    searchScrollbarMarkers = [];
+    sourceScrollbarCentersCache = null;
     textareaEl?.focus({ preventScroll: true });
+  }
+
+  function replaceAllDocumentSearchMatches(replacement: string) {
+    if (!isSearchOpen || !searchQuery || !searchMatches.length) return;
+    if (shouldShowDelimitedTableEditor && !isActiveDocumentEditEnabled) return;
+    multiCaretController.clear();
+    const activeIdx = searchIndex >= 0 ? searchIndex : 0;
+    const result = replaceAllDocumentMatches(fileContent, searchMatches, replacement, activeIdx);
+    if (result.replacedCount === 0) return;
+    if (result.content === fileContent) {
+      showTransientStatus(t('search.replacedAll', { count: result.replacedCount }));
+      return;
+    }
+    searchOffset = result.targetStart;
+    commitManualEditorEdit(
+      result.content,
+      { start: result.targetStart, end: result.targetEnd, direction: 'forward' },
+      { keepRenderCaretVisible: isRenderMode && !shouldShowDelimitedTableEditor }
+    );
+    showTransientStatus(t('search.replacedAll', { count: result.replacedCount }));
+    scheduleRenderedHighlights();
   }
 
   function moveDocumentSearch(direction: -1 | 1) {
@@ -3770,10 +3828,171 @@
     scheduleRenderedHighlights();
   }
 
+  function findDelimitedCellRowForOffset(
+    cells: ReadonlyArray<{ row: number; offsets: number[] }>,
+    offset: number
+  ): number {
+    if (!cells.length) return 0;
+    let low = 0;
+    let high = cells.length - 1;
+    let best = 0;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const start = cells[mid].offsets[0] ?? 0;
+      if (start <= offset) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return cells[best]?.row ?? 0;
+  }
+
+  function syncDocumentSearchScrollbarMarkers() {
+    if (!isBrowser || !isSearchOpen || !searchMatches.length || !editorAreaEl) {
+      searchScrollbarTrack = null;
+      searchScrollbarMarkers = [];
+      return;
+    }
+    const surface = shouldShowDelimitedTableEditor
+      ? editorAreaEl.querySelector<HTMLElement>('.table-scroll-region')
+      : shouldRenderHighlightLayer
+        ? editorViewportEl
+        : textareaEl;
+    if (!surface || surface.clientHeight <= 0 || surface.scrollHeight <= surface.clientHeight + 1) {
+      searchScrollbarTrack = null;
+      searchScrollbarMarkers = [];
+      return;
+    }
+
+    const areaBounds = editorAreaEl.getBoundingClientRect();
+    const surfaceBounds = surface.getBoundingClientRect();
+    const surfaceStyle = getComputedStyle(surface);
+    const borderLeft = Number.parseFloat(surfaceStyle.borderLeftWidth) || 0;
+    const borderRight = Number.parseFloat(surfaceStyle.borderRightWidth) || 0;
+    const verticalScrollbarWidth = Math.max(
+      0,
+      surface.offsetWidth - surface.clientWidth - borderLeft - borderRight
+    );
+    const trackWidth = verticalScrollbarWidth > 0 ? verticalScrollbarWidth : 12;
+    const isLeftScrollbar = surface.clientLeft > borderLeft + 1;
+    const trackLeft = isLeftScrollbar
+      ? surfaceBounds.left - areaBounds.left + borderLeft
+      : surfaceBounds.right - areaBounds.left - borderRight - trackWidth;
+    const trackTop = surfaceBounds.top - areaBounds.top + surface.clientTop;
+    const trackHeight = surface.clientHeight;
+    if (trackHeight <= 0) {
+      searchScrollbarTrack = null;
+      searchScrollbarMarkers = [];
+      return;
+    }
+
+    const activeStart = currentSearchMatch?.start ?? -1;
+    const totalScrollHeight = Math.max(1, surface.scrollHeight);
+    let positions: Array<{ ratio: number; active: boolean }>;
+
+    if (shouldShowDelimitedTableEditor) {
+      const rowCenters = new Map<number, number>();
+      for (const rowEl of surface.querySelectorAll<HTMLElement>('[data-table-row-container]')) {
+        const rowIndex = Number(rowEl.dataset.tableRowContainer);
+        if (!Number.isFinite(rowIndex)) continue;
+        const rowRect = rowEl.getBoundingClientRect();
+        rowCenters.set(
+          rowIndex,
+          (rowRect.top - surfaceBounds.top + surface.scrollTop + rowRect.height / 2) / totalScrollHeight
+        );
+      }
+      const totalRows = Math.max(1, activeDelimitedTableDocument?.rows.length ?? 1);
+      const cells = delimitedSearchCells;
+      positions = searchMatches.map(match => {
+        const rowIndex = findDelimitedCellRowForOffset(cells, match.start);
+        const ratio = rowCenters.get(rowIndex) ?? (rowIndex + 0.5) / totalRows;
+        return { ratio, active: match.start === activeStart };
+      });
+    } else if (shouldRenderHighlightLayer) {
+      positions = searchMatches.map(match => {
+        const lineIndex = findLineIndexForOffset(match.start);
+        const tableBlock = markdownTableByLine.get(lineIndex);
+        const richBlock = markdownRichByLine.get(lineIndex);
+        const block = tableBlock ?? richBlock;
+        let centerY: number;
+        if (block) {
+          const blockTop = getRenderLineTop(block.startLine) + editorTopPadding;
+          const blockHeight = Math.max(measuredLineHeight, getRenderLineHeight(block.startLine));
+          const span = Math.max(1, block.endLine - block.startLine + 1);
+          centerY = blockTop + ((lineIndex - block.startLine + 0.5) / span) * blockHeight;
+        } else {
+          const lineTop = getRenderLineTop(lineIndex) + editorTopPadding;
+          const lineHeight = Math.max(measuredLineHeight, getRenderLineHeight(lineIndex));
+          if (lineHeight > measuredLineHeight * 1.25) {
+            const lineStart = lineStartOffsets[lineIndex] ?? 0;
+            const lineEnd = getLineEndOffset(fileContent, lineStart);
+            const lineLen = Math.max(1, lineEnd - lineStart);
+            const intraRatio = clamp((match.start - lineStart) / lineLen, 0, 1);
+            centerY = lineTop + measuredLineHeight * 0.5 + intraRatio * Math.max(0, lineHeight - measuredLineHeight);
+          } else {
+            centerY = lineTop + lineHeight * 0.5;
+          }
+        }
+        return { ratio: centerY / totalScrollHeight, active: match.start === activeStart };
+      });
+    } else if (textareaEl && fileContent.length <= 200_000 && searchMatches.length <= 2000) {
+      const clientWidth = textareaEl.clientWidth;
+      let cached = sourceScrollbarCentersCache;
+      if (
+        !cached
+        || cached.content !== fileContent
+        || cached.query !== searchQuery
+        || cached.caseSensitive !== searchCaseSensitive
+        || cached.clientWidth !== clientWidth
+        || cached.fontSize !== currentFontSize
+        || cached.tabSize !== tabSize
+      ) {
+        const nativeIndex = getTextOffsetIndex(fileContent);
+        const nativeMatches = searchMatches.map(match => ({
+          start: contentOffsetToTextareaOffset(nativeIndex, match.start),
+          end: contentOffsetToTextareaOffset(nativeIndex, match.end)
+        }));
+        const measured = measureTextareaMatchCenters(textareaEl, nativeMatches);
+        cached = {
+          content: fileContent,
+          query: searchQuery,
+          caseSensitive: searchCaseSensitive,
+          clientWidth,
+          fontSize: currentFontSize,
+          tabSize,
+          centers: measured.centers,
+          scrollHeight: measured.scrollHeight
+        };
+        sourceScrollbarCentersCache = cached;
+      }
+      const denom = Math.max(1, cached.scrollHeight, totalScrollHeight);
+      positions = searchMatches.map((match, index) => ({
+        ratio: (cached.centers[index] ?? 0) / denom,
+        active: match.start === activeStart
+      }));
+    } else {
+      const totalLines = Math.max(1, lineStartOffsets.length);
+      positions = searchMatches.map(match => {
+        const lineIndex = findLineIndexForOffset(match.start);
+        return { ratio: (lineIndex + 0.5) / totalLines, active: match.start === activeStart };
+      });
+    }
+
+    searchScrollbarTrack = { left: trackLeft, top: trackTop, width: trackWidth, height: trackHeight };
+    searchScrollbarMarkers = buildSearchScrollbarMarkers(positions, trackHeight, 3);
+  }
+
   $effect(() => {
     // 본문 입력 때 검색 결과를 다시 계산하되 사용자의 새 캐럿 위치를 빼앗지 않는다.
-    void [searchQuery, searchOffset, activeTabId, isSearchOpen, isRenderMode];
+    void [searchQuery, searchCaseSensitive, searchOffset, activeTabId, isSearchOpen, isRenderMode];
     untrack(() => { void revealDocumentSearchMatch(); });
+  });
+
+  $effect(() => {
+    void activeTabId;
+    untrack(() => { searchPanel?.closeReplacePopup(false); });
   });
 
   $effect(() => {
@@ -3781,6 +4000,48 @@
     const repaint = () => scheduleRenderedHighlights();
     window.addEventListener('scroll', repaint, true);
     return () => window.removeEventListener('scroll', repaint, true);
+  });
+
+  $effect(() => {
+    if (!isBrowser || !isSearchOpen) {
+      searchScrollbarTrack = null;
+      searchScrollbarMarkers = [];
+      return;
+    }
+    void [
+      searchMatches,
+      currentSearchMatch,
+      fileContent,
+      activeTabId,
+      isRenderMode,
+      shouldRenderHighlightLayer,
+      shouldShowDelimitedTableEditor,
+      renderEditorScrollHeight,
+      editorViewportWidth,
+      liveEditorViewportWidth,
+      clientHeight,
+      currentFontSize,
+      tabSize,
+      locale
+    ];
+    let frame = requestAnimationFrame(() => {
+      frame = 0;
+      syncDocumentSearchScrollbarMarkers();
+    });
+    const observer = editorAreaEl
+      ? new ResizeObserver(() => {
+          if (frame) cancelAnimationFrame(frame);
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            syncDocumentSearchScrollbarMarkers();
+          });
+        })
+      : null;
+    if (observer && editorAreaEl) observer.observe(editorAreaEl);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
   });
 
   let fencedCodeByDelimiterLine = $derived.by(() => {
@@ -6166,8 +6427,9 @@
       else moveDocumentSearch(e.shiftKey ? -1 : 1);
     } else if (e.key === 'Escape' && isSearchOpen) {
       e.preventDefault();
-      closeDocumentSearch();
-    } else if (e.target instanceof HTMLElement && e.target.closest('.document-search')) {
+      if (searchPanel?.isReplacePopupOpen()) searchPanel.closeReplacePopup(true);
+      else closeDocumentSearch();
+    } else if (e.target instanceof HTMLElement && e.target.closest('.document-search, .document-search-replace-popup')) {
       // Svelte 위임 이벤트와 window 리스너의 순서와 관계없이 검색어 편집을 본문 명령에서 분리한다.
       return;
     } else if (e.key === 'Escape') {
@@ -7712,10 +7974,13 @@
       commands={editorMenuCommands}
     />
     {#if isSearchOpen}
-      <DocumentSearch bind:this={searchPanel} {locale} query={searchQuery}
+      <DocumentSearch bind:this={searchPanel} {locale} query={searchQuery} caseSensitive={searchCaseSensitive}
         current={searchIndex + 1} total={searchMatches.length} hiddenMatch={searchHiddenMatch}
+        canReplace={!shouldShowDelimitedTableEditor || isActiveDocumentEditEnabled}
         onquery={query => { searchQuery = query; searchOffset = 0; }}
-        onmove={moveDocumentSearch} onclose={closeDocumentSearch}
+        oncasesensitive={next => { searchCaseSensitive = next; }}
+        onmove={moveDocumentSearch} onreplaceall={replaceAllDocumentSearchMatches}
+        onclose={closeDocumentSearch}
         onsource={() => { isRenderMode = false; }} />
       {#each searchDecorations as decoration}
         <span class="document-search-highlight" class:current={decoration.active} data-search-start={decoration.start}
@@ -7725,6 +7990,7 @@
     {/if}
     <!-- 편집 공간 -->
     <main
+      bind:this={editorAreaEl}
       class="editor-area"
       style:--editor-layout-width={`${editorViewportWidth}px`}
       class:render-mode={isRenderMode && isEnhancedDocumentWithinBudget}
@@ -7732,6 +7998,22 @@
       class:render-custom-selection={shouldRenderHighlightLayer}
       class:render-wrap-settling={isRenderMode && isEnhancedDocumentWithinBudget && isRenderWrapSettling}
     >
+      {#if isSearchOpen && searchScrollbarTrack && searchScrollbarMarkers.length > 0}
+        <div
+          class="document-search-scrollbar-track"
+          data-testid="search-scrollbar-markers"
+          style="left: {searchScrollbarTrack.left}px; top: {searchScrollbarTrack.top}px; width: {searchScrollbarTrack.width}px; height: {searchScrollbarTrack.height}px;"
+          aria-hidden="true"
+        >
+          {#each searchScrollbarMarkers as marker}
+            <span
+              class="document-search-scrollbar-marker"
+              class:current={marker.active}
+              style="top: {marker.top}px;"
+            ></span>
+          {/each}
+        </div>
+      {/if}
       {#if shouldShowNewDocumentFormatToolbar && isNewDocumentFormatPickerOpen}
         <div
           bind:this={newDocumentFormatPickerEl}
@@ -8111,6 +8393,7 @@
 <style>
   :global(:root) {
     /* Windows 11 Fluent Notepad Light/Dark CSS variables */
+    color-scheme: light;
     --font-notepad: "Consolas", "Courier New", "Malgun Gothic", monospace;
     --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
 
@@ -8134,6 +8417,14 @@
     --bg-modal: #ffffff;
     --bg-overlay: rgba(0, 0, 0, 0.2);
 
+    /* 테마 스크롤바 변수 */
+    --scrollbar-size: 12px;
+    --scrollbar-track: transparent;
+    --scrollbar-thumb: rgba(28, 28, 28, 0.24);
+    --scrollbar-thumb-hover: rgba(28, 28, 28, 0.42);
+    --scrollbar-thumb-active: rgba(28, 28, 28, 0.56);
+    --scrollbar-corner: transparent;
+
     /* 렌더 모드 하이라이팅 색상 */
     --color-hl-code-bg: #e2e8f0;
     --color-hl-code-text: #0078d4;
@@ -8150,6 +8441,7 @@
   }
 
   :global(body.theme-dark) {
+    color-scheme: dark;
     --bg-window: #1e1e1e;
     --bg-editor: #1b1b1b;
     --bg-menu-hover: #2d2d2d;
@@ -8168,6 +8460,12 @@
 
     --bg-modal: #2c2c2c;
     --bg-overlay: rgba(0, 0, 0, 0.4);
+
+    --scrollbar-track: transparent;
+    --scrollbar-thumb: rgba(227, 227, 227, 0.24);
+    --scrollbar-thumb-hover: rgba(227, 227, 227, 0.40);
+    --scrollbar-thumb-active: rgba(227, 227, 227, 0.55);
+    --scrollbar-corner: transparent;
 
     /* 다크모드 하이라이팅 색상 */
     --color-hl-code-bg: rgba(86, 156, 214, 0.15);
@@ -8429,6 +8727,52 @@
     overflow: hidden;
     font-family: var(--font-ui);
     color: var(--text-color);
+  }
+
+  :global(*::-webkit-scrollbar) {
+    width: var(--scrollbar-size);
+    height: var(--scrollbar-size);
+    background-color: var(--scrollbar-track);
+  }
+
+  :global(*::-webkit-scrollbar-track) {
+    background-color: var(--scrollbar-track);
+  }
+
+  :global(*::-webkit-scrollbar-thumb) {
+    background-color: var(--scrollbar-thumb);
+    background-clip: content-box;
+    border: 3px solid transparent;
+    border-radius: 999px;
+    min-height: 32px;
+    min-width: 32px;
+  }
+
+  :global(*::-webkit-scrollbar-thumb:hover) {
+    background-color: var(--scrollbar-thumb-hover);
+    border-width: 2px;
+  }
+
+  :global(*::-webkit-scrollbar-thumb:active) {
+    background-color: var(--scrollbar-thumb-active);
+    border-width: 2px;
+  }
+
+  :global(*::-webkit-scrollbar-corner) {
+    background-color: var(--scrollbar-corner);
+  }
+
+  :global(*::-webkit-scrollbar-button) {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    :global(*) {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
   }
 
   .app-container {
@@ -8983,6 +9327,11 @@
   .render-mode .editor-viewport {
     overflow-x: hidden;
     overflow-y: auto;
+    --scrollbar-track: var(--color-render-bg, var(--bg-editor));
+    --scrollbar-thumb: color-mix(in srgb, var(--color-render-text, var(--text-color)) 24%, transparent);
+    --scrollbar-thumb-hover: color-mix(in srgb, var(--color-render-text, var(--text-color)) 40%, transparent);
+    --scrollbar-thumb-active: color-mix(in srgb, var(--color-render-text, var(--text-color)) 54%, transparent);
+    --scrollbar-corner: var(--color-render-bg, var(--bg-editor));
   }
 
   .editor-render-scroll-extent {
@@ -9205,6 +9554,8 @@
     width: 100%;
     height: 100%;
     background-color: var(--bg-editor);
+    --scrollbar-track: var(--bg-editor);
+    --scrollbar-corner: var(--bg-editor);
     border: 0;
     margin: 0;
     outline: none;
@@ -9263,6 +9614,27 @@
   .document-search-highlight.current {
     background: color-mix(in srgb, var(--color-search-current-highlight) 50%, transparent);
     box-shadow: inset 0 0 0 1px var(--color-search-current-highlight);
+  }
+
+  .document-search-scrollbar-track {
+    position: absolute;
+    z-index: 6;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .document-search-scrollbar-marker {
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    height: 3px;
+    border-radius: 1.5px;
+    background: color-mix(in srgb, var(--color-search-highlight) 78%, transparent);
+  }
+
+  .document-search-scrollbar-marker.current {
+    background: var(--color-search-current-highlight);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg-editor) 65%, transparent);
   }
 
   .render-selection-decoration {

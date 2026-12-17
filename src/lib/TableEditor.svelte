@@ -1567,6 +1567,11 @@
     overflow: auto;
     padding: 32px 8px 8px 32px;
     box-sizing: border-box;
+    --scrollbar-track: var(--color-render-bg, var(--bg-editor));
+    --scrollbar-thumb: color-mix(in srgb, var(--color-render-text, var(--text-color)) 24%, transparent);
+    --scrollbar-thumb-hover: color-mix(in srgb, var(--color-render-text, var(--text-color)) 40%, transparent);
+    --scrollbar-thumb-active: color-mix(in srgb, var(--color-render-text, var(--text-color)) 54%, transparent);
+    --scrollbar-corner: var(--color-render-bg, var(--bg-editor));
   }
 
   .table-editor.embedded {

@@ -1,5 +1,14 @@
 export interface SearchMatch { start: number; end: number }
 export interface SearchRect { left: number; top: number; width: number; height: number }
+export interface SearchMatchOptions { caseSensitive?: boolean }
+export interface SearchReplaceAllResult {
+  content: string;
+  replacedCount: number;
+  targetStart: number;
+  targetEnd: number;
+}
+export interface SearchScrollbarMarker { top: number; active: boolean }
+export interface SearchScrollbarTrack { left: number; top: number; width: number; height: number }
 
 export function getSearchClipRect(element: Element): SearchRect {
   const bounds = element.getBoundingClientRect();
@@ -8,10 +17,84 @@ export function getSearchClipRect(element: Element): SearchRect {
 }
 
 /** 정규식 문법을 해석하지 않으며 대소문자 변환으로 원문 위치가 달라지지 않는다. */
-export function findDocumentMatches(content: string, query: string): SearchMatch[] {
+export function findDocumentMatches(content: string, query: string, options: SearchMatchOptions = {}): SearchMatch[] {
   if (!query) return [];
+  const caseSensitive = options.caseSensitive ?? true;
+  if (caseSensitive) {
+    const matches: SearchMatch[] = [];
+    for (let index = content.indexOf(query); index !== -1; index = content.indexOf(query, index + query.length)) {
+      matches.push({ start: index, end: index + query.length });
+    }
+    return matches;
+  }
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   return Array.from(content.matchAll(pattern), match => ({ start: match.index, end: match.index + match[0].length }));
+}
+
+/** 리터럴 교체 문자열($&, $$ 등 포함)로 모든 일치 항목을 한 번에 바꾼다. */
+export function replaceAllDocumentMatches(
+  content: string,
+  matches: readonly SearchMatch[],
+  replacement: string,
+  activeIndex = 0
+): SearchReplaceAllResult {
+  if (!matches.length) return { content, replacedCount: 0, targetStart: 0, targetEnd: 0 };
+  const targetIdx = Math.max(0, Math.min(activeIndex, matches.length - 1));
+  const parts: string[] = [];
+  let cursor = 0;
+  let outOffset = 0;
+  let targetStart = 0;
+  let targetEnd = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    if (match.start > cursor) {
+      const unchanged = content.slice(cursor, match.start);
+      parts.push(unchanged);
+      outOffset += unchanged.length;
+    }
+    if (i === targetIdx) {
+      targetStart = outOffset;
+      targetEnd = outOffset + replacement.length;
+    }
+    parts.push(replacement);
+    outOffset += replacement.length;
+    cursor = match.end;
+  }
+  if (cursor < content.length) parts.push(content.slice(cursor));
+  return { content: parts.join(''), replacedCount: matches.length, targetStart, targetEnd };
+}
+
+/** 세로 스크롤바 트랙 높이에 맞춰 검색 위치 마커를 묶고 활성 결과를 우선 배치한다. */
+export function buildSearchScrollbarMarkers(
+  positions: ReadonlyArray<{ ratio: number; active: boolean }>,
+  trackHeight: number,
+  markerHeight = 3
+): SearchScrollbarMarker[] {
+  if (trackHeight <= 0 || positions.length === 0) return [];
+  const clampedMarkerHeight = Math.max(1, markerHeight);
+  const usableHeight = Math.max(0, trackHeight - clampedMarkerHeight);
+  const bucketSize = 2;
+  const buckets = new Map<number, SearchScrollbarMarker>();
+  for (const item of positions) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(item.ratio) ? item.ratio : 0));
+    const top = Math.round(clamped * usableHeight);
+    const bucket = Math.floor(top / bucketSize);
+    const existing = buckets.get(bucket);
+    if (!existing) {
+      buckets.set(bucket, { top, active: item.active });
+    } else if (item.active) {
+      buckets.set(bucket, { top, active: true });
+    }
+  }
+  const inactive: SearchScrollbarMarker[] = [];
+  const active: SearchScrollbarMarker[] = [];
+  for (const marker of buckets.values()) {
+    if (marker.active) active.push(marker);
+    else inactive.push(marker);
+  }
+  inactive.sort((a, b) => a.top - b.top);
+  active.sort((a, b) => a.top - b.top);
+  return [...inactive, ...active];
 }
 
 export function findMatchFromOffset(matches: SearchMatch[], offset: number): number {
@@ -50,9 +133,7 @@ export function getSearchRangeRects(range: Range): DOMRect[] {
   return rects;
 }
 
-/** 입력 요소의 글꼴·폭·여백과 스크롤을 그대로 사용한다. 렌더 모드의 투명 입력층에는 쓰지 않는다. */
-export function measureTextareaMatches(input: HTMLTextAreaElement, matches: SearchMatch[]): SearchRect[][] {
-  if (!matches.length) return [];
+function createTextareaMirror(input: HTMLTextAreaElement): HTMLDivElement {
   const style = getComputedStyle(input);
   const mirror = document.createElement('div');
   for (const property of ['font-family', 'font-size', 'font-weight', 'font-style', 'font-variant',
@@ -61,11 +142,20 @@ export function measureTextareaMatches(input: HTMLTextAreaElement, matches: Sear
     'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'direction']) {
     mirror.style.setProperty(property, style.getPropertyValue(property));
   }
-  Object.assign(mirror.style, { position: 'fixed', left: '0', top: '0', width: `${input.clientWidth}px`,
-    boxSizing: 'border-box', visibility: 'hidden', pointerEvents: 'none' });
+  Object.assign(mirror.style, {
+    position: 'fixed', left: '0', top: '0', width: `${input.clientWidth}px`,
+    boxSizing: 'border-box', visibility: 'hidden', pointerEvents: 'none'
+  });
   mirror.textContent = input.value + '\u200b';
   mirror.setAttribute('aria-hidden', 'true');
   document.body.append(mirror);
+  return mirror;
+}
+
+/** 입력 요소의 글꼴·폭·여백과 스크롤을 그대로 사용한다. 렌더 모드의 투명 입력층에는 쓰지 않는다. */
+export function measureTextareaMatches(input: HTMLTextAreaElement, matches: SearchMatch[]): SearchRect[][] {
+  if (!matches.length) return [];
+  const mirror = createTextareaMirror(input);
   try {
     const bounds = input.getBoundingClientRect();
     const origin = mirror.getBoundingClientRect();
@@ -80,6 +170,31 @@ export function measureTextareaMatches(input: HTMLTextAreaElement, matches: Sear
         width: rect.width, height: rect.height
       }));
     });
+  } finally { mirror.remove(); }
+}
+
+/** 원문 모드 textarea의 각 검색 결과 세로 중심 좌표(스크롤바 마커 비율 계산용)를 측정한다. */
+export function measureTextareaMatchCenters(
+  input: HTMLTextAreaElement,
+  matches: readonly SearchMatch[]
+): { centers: number[]; scrollHeight: number } {
+  if (!matches.length) return { centers: [], scrollHeight: Math.max(input.scrollHeight, 1) };
+  const mirror = createTextareaMirror(input);
+  try {
+    const origin = mirror.getBoundingClientRect();
+    const node = mirror.firstChild!;
+    const length = input.value.length;
+    const centers = matches.map(match => {
+      const range = document.createRange();
+      range.setStart(node, Math.min(match.start, length));
+      range.setEnd(node, Math.min(match.end, length));
+      const rect = range.getClientRects()[0];
+      return rect ? rect.top - origin.top + rect.height / 2 : 0;
+    });
+    return {
+      centers,
+      scrollHeight: Math.max(input.scrollHeight, mirror.scrollHeight, 1)
+    };
   } finally { mirror.remove(); }
 }
 

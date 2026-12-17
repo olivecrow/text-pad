@@ -427,6 +427,11 @@
       <span>{t('settings.preview')}</span><span>{sourceMode ? 'notes.txt' : 'example.json'}</span>
     </div>
     <div class="preview-document" dir="ltr"
+      style:--scrollbar-track={colors.renderBg}
+      style:--scrollbar-corner={colors.renderBg}
+      style:--scrollbar-thumb={`color-mix(in srgb, ${colors.renderText} 24%, transparent)`}
+      style:--scrollbar-thumb-hover={`color-mix(in srgb, ${colors.renderText} 40%, transparent)`}
+      style:--scrollbar-thumb-active={`color-mix(in srgb, ${colors.renderText} 54%, transparent)`}
       style:font-family={sourceMode ? 'var(--font-notepad, Consolas, monospace)' : currentRenderFontFamilyCSS}
       style:font-size={(sourceMode ? sourceFontSize : renderFontSize) + 'pt'}
       style:font-weight={sourceMode ? '400' : colors.renderFontWeight}>
@@ -1024,7 +1029,7 @@
   .settings-search kbd { white-space: nowrap; font-size: 10px; font-family: inherit; opacity: .8; }
   .icon-button { display: flex; align-items: center; justify-content: center; padding: 2px; border: 0; border-radius: 3px; background: transparent; }
   .icon-button:hover { background: var(--bg-menu-hover); }
-  .settings-navigation { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 9px 16px; scrollbar-width: thin; }
+  .settings-navigation { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 9px 16px; }
   .navigation-label { margin: 18px 10px 7px; font-size: 11px; color: var(--text-muted); font-weight: 600; letter-spacing: .3px; }
   .navigation-subheading { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 2px 10px; color: var(--text-muted); font-size: 12px; }
   .navigation-subheading:not(:first-of-type) { margin-top: 4px; }
@@ -1059,7 +1064,7 @@
   .settings-breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; color: var(--text-muted); font-size: 11px; margin-bottom: 8px; }
   .settings-page-header h1 { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.3; letter-spacing: -.5px; }
   .settings-page-header > p { margin: 7px 0 0; color: var(--text-muted); font-size: 12px; }
-  .settings-content { flex: 1; min-height: 0; overflow: auto; padding: 24px 28px; scroll-padding-block: 16px; scrollbar-width: thin; }
+  .settings-content { flex: 1; min-height: 0; overflow: auto; padding: 24px 28px; scroll-padding-block: 16px; }
   .settings-content-inner { display: flex; flex-direction: column; gap: 22px; width: 100%; max-width: 900px; margin-inline-end: auto; }
   .settings-section { display: flex; flex-direction: column; gap: 12px; }
   .settings-section + .settings-section { margin-top: 5px; }
