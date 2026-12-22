@@ -183,6 +183,7 @@
   import {
     canInsertAutoPairAt,
     createDefaultAutoPairAllowedFollowingStrings,
+    getAutoPairSelectionWrapEdit,
     hasOpenQuoteBeforeCaret,
     hasSymmetricRepeatedQuoteAtCaret
   } from "$lib/auto-pair";
@@ -5706,11 +5707,28 @@
 
   function handleRenderAutoPairInput(event: KeyboardEvent): boolean {
     if (!renderAutoPairEditing) return false;
-    if (!textareaEl || event.isComposing) return false;
+    if (!textareaEl || event.isComposing || isComposingEditorText) return false;
     if (event.ctrlKey || event.altKey || event.metaKey) return false;
 
-    const { start, end } = getTextareaSelectionInContent();
-    if (start !== end) return false;
+    const selection = getTextareaSelectionInContent();
+    const { start, end } = selection;
+    if (start !== end) {
+      const closingChar = renderAutoClosingPairs[event.key];
+      if (!closingChar) return false;
+      if (shouldBlockPartialFencedCodeSelectionEdit(start, end)) {
+        event.preventDefault();
+        return true;
+      }
+
+      const edit = getAutoPairSelectionWrapEdit(fileContent, selection, event.key, closingChar);
+      if (!edit) return false;
+
+      event.preventDefault();
+      markdownHeadingReplacementCaret = null;
+      markdownSyntaxEditRange = null;
+      commitRenderEditorEdit(edit.content, edit.selection);
+      return true;
+    }
 
     // 여러 언어의 글자·결합 문자·숫자 뒤에서는 아포스트로피를 한 번만 입력한다.
     if (event.key === "'" && hasWordCharacterBefore(fileContent, start)) return false;
@@ -5846,9 +5864,24 @@
     if (event.ctrlKey || event.altKey || event.metaKey) return false;
 
     const { start, end } = getTextareaSelectionInContent();
-    if (start !== end || isLineInsideFencedCodeBlock(getLineStartOffset(fileContent, start))) return false;
+    const lineStart = getLineStartOffset(fileContent, start);
+    if (start !== end || isLineInsideFencedCodeBlock(lineStart)) return false;
 
-    const edit = getMarkdownHeadingSpaceEdit(fileContent, start);
+    const lineEnd = getLineEndOffset(fileContent, start);
+    let leadingHiddenSyntaxEnd: number | undefined;
+    const model = getRenderEditModel(start);
+    if (model) {
+      const localLineStart = Math.max(0, lineStart - model.start);
+      const firstVisible = model.index.deletion(localLineStart, 1);
+      if (firstVisible) {
+        const absoluteStart = model.start + firstVisible.start;
+        if (absoluteStart > lineStart && absoluteStart < start && absoluteStart <= lineEnd) {
+          leadingHiddenSyntaxEnd = absoluteStart;
+        }
+      }
+    }
+
+    const edit = getMarkdownHeadingSpaceEdit(fileContent, start, { leadingHiddenSyntaxEnd });
     if (!edit) return false;
 
     event.preventDefault();

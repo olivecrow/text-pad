@@ -1,4 +1,10 @@
+import type { EditorSelection } from './editor-selection';
 import { canOpenQuoteAt, findClosingQuote, isEscapedAt, type QuoteCharacter } from './quote-boundaries';
+
+export interface AutoPairWrapEdit {
+  content: string;
+  selection: EditorSelection;
+}
 
 export const defaultAutoPairAllowedFollowingStrings = ['=', ':'] as const;
 export const maximumAutoPairAllowedFollowingStringCount = 32;
@@ -65,6 +71,27 @@ export function hasOpenQuoteBeforeCaret(content: string, caret: number, quote: Q
     i = closing;
   }
   return false;
+}
+
+export function getAutoPairSelectionWrapEdit(
+  content: string,
+  selection: EditorSelection,
+  openingChar: string,
+  closingChar: string
+): AutoPairWrapEdit | null {
+  const start = Math.max(0, Math.min(selection.start, selection.end, content.length));
+  const end = Math.max(start, Math.min(Math.max(selection.start, selection.end), content.length));
+  if (start === end) return null;
+
+  const selectedText = content.slice(start, end);
+  return {
+    content: `${content.slice(0, start)}${openingChar}${selectedText}${closingChar}${content.slice(end)}`,
+    selection: {
+      start: start + openingChar.length,
+      end: end + openingChar.length,
+      ...(selection.direction === 'backward' ? { direction: 'backward' as const } : {})
+    }
+  };
 }
 
 export function hasSymmetricRepeatedQuoteAtCaret(content: string, caret: number, quote: QuoteCharacter): boolean {

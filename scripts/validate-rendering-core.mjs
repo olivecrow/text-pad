@@ -1544,6 +1544,67 @@ try {
   assert.equal(markdownHeadingEdit.canInsertMarkdownHeadingReplacementMarker('###### Existing', 5), true);
   assert.equal(markdownHeadingEdit.canInsertMarkdownHeadingReplacementMarker('####### Existing', 6), false);
   assert.equal(markdownHeadingEdit.canInsertMarkdownHeadingReplacementMarker('Plain text', 0), false);
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## ###', 6), {
+    content: '### ',
+    selection: { start: 4, end: 4 }
+  });
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## ###제목', 6), {
+    content: '### 제목',
+    selection: { start: 4, end: 4 }
+  });
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('### #제목', 5), {
+    content: '# 제목',
+    selection: { start: 2, end: 2 }
+  });
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## ##제목', 5), {
+    content: '## 제목',
+    selection: { start: 3, end: 3 }
+  });
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('  ## ###제목', 8), {
+    content: '  ### 제목',
+    selection: { start: 6, end: 6 }
+  });
+  assert.deepEqual(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('top\r\n## ###제목\r\nbottom', 11), {
+    content: 'top\r\n### 제목\r\nbottom',
+    selection: { start: 9, end: 9 }
+  });
+  assert.deepEqual(
+    markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## **###제목**', 8, { leadingHiddenSyntaxEnd: 5 }),
+    { content: '### **제목**', selection: { start: 6, end: 6 } }
+  );
+  assert.deepEqual(
+    markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## [###제목](https://example.com)', 7, { leadingHiddenSyntaxEnd: 4 }),
+    { content: '### [제목](https://example.com)', selection: { start: 5, end: 5 } }
+  );
+  assert.equal(
+    markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## `###code`', 7, { leadingHiddenSyntaxEnd: 4 }),
+    null
+  );
+  assert.equal(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## #######제목', 10), null);
+  assert.equal(markdownHeadingEdit.getMarkdownHeadingSpaceEdit('## 본문 ###제목', 9), null);
+
+  for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}'], ['"', '"'], ["'", "'"], ['`', '`']]) {
+    assert.deepEqual(
+      autoPair.getAutoPairSelectionWrapEdit('foo bar baz', { start: 4, end: 7 }, open, close),
+      { content: `foo ${open}bar${close} baz`, selection: { start: 5, end: 8 } }
+    );
+  }
+  assert.deepEqual(
+    autoPair.getAutoPairSelectionWrapEdit('foo bar baz', { start: 4, end: 7, direction: 'backward' }, '(', ')'),
+    { content: 'foo (bar) baz', selection: { start: 5, end: 8, direction: 'backward' } }
+  );
+  assert.deepEqual(
+    autoPair.getAutoPairSelectionWrapEdit('a\nb\nc', { start: 0, end: 3 }, '[', ']'),
+    { content: '[a\nb]\nc', selection: { start: 1, end: 4 } }
+  );
+  assert.deepEqual(
+    autoPair.getAutoPairSelectionWrapEdit('a\r\nb\r\nc', { start: 0, end: 4 }, '{', '}'),
+    { content: '{a\r\nb}\r\nc', selection: { start: 1, end: 5 } }
+  );
+  assert.equal(
+    autoPair.getAutoPairSelectionWrapEdit('foo', { start: 1, end: 1 }, '(', ')'),
+    null
+  );
 
   const selectedMarkdownRender = documentFormats.parseDocumentForRender('## Heading', {
     pathOrName: 'Heading',
