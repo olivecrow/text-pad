@@ -313,6 +313,8 @@ export const frenchTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "Passer au mode source",
   "toolbar.switchToRender": "Passer au mode rendu",
   "toolbar.settings": "Paramètres",
+  "status.characterCount": "Car. {count}",
+  "status.selectedCharacterCount": "Sél. {count}",
   "status.lineColumn": "Ligne {line}, Col {column}",
   "status.largeFileRaw": "Fichier volumineux · Texte brut",
   "status.largeFileRawHint": "Le rendu gourmand en ressources a été ignoré pour préserver la sécurité de l’édition.",

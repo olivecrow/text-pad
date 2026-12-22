@@ -313,6 +313,8 @@ export const japaneseTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "ソースモードに切り替え",
   "toolbar.switchToRender": "レンダモードに切り替え",
   "toolbar.settings": "設定",
+  "status.characterCount": "{count} 文字",
+  "status.selectedCharacterCount": "選択 {count} 文字",
   "status.lineColumn": "行 {line}、列 {column}",
   "status.largeFileRaw": "大きなファイル · プレーンテキスト",
   "status.largeFileRawHint": "安全に編集できるよう、負荷の高いレンダリングを省略しました。",

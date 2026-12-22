@@ -313,6 +313,8 @@ export const arabicTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "التبديل إلى وضع المصدر",
   "toolbar.switchToRender": "التبديل إلى وضع العرض",
   "toolbar.settings": "الإعدادات",
+  "status.characterCount": "الأحرف {count}",
+  "status.selectedCharacterCount": "المحدد {count}",
   "status.lineColumn": "السطر {line}، العمود {column}",
   "status.largeFileRaw": "ملف كبير · نص عادي",
   "status.largeFileRawHint": "تم تخطي العرض كثيف الموارد للحفاظ على أمان التحرير.",

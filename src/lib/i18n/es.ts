@@ -313,6 +313,8 @@ export const spanishTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "Cambiar a modo origen",
   "toolbar.switchToRender": "Cambiar a modo renderizado",
   "toolbar.settings": "Configuración",
+  "status.characterCount": "Car. {count}",
+  "status.selectedCharacterCount": "Sel. {count}",
   "status.lineColumn": "Lín {line}, Col {column}",
   "status.largeFileRaw": "Archivo grande · Texto sin formato",
   "status.largeFileRawHint": "Se omitió el renderizado intensivo para mantener una edición segura.",

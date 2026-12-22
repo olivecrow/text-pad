@@ -313,6 +313,8 @@ export const germanTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "In Quellmodus wechseln",
   "toolbar.switchToRender": "In Rendermodus wechseln",
   "toolbar.settings": "Einstellungen",
+  "status.characterCount": "{count} Zeichen",
+  "status.selectedCharacterCount": "Auswahl {count}",
   "status.lineColumn": "Zl {line}, Sp {column}",
   "status.largeFileRaw": "Große Datei · Nur Text",
   "status.largeFileRawHint": "Für sicheres Bearbeiten wurde die ressourcenintensive Darstellung übersprungen.",

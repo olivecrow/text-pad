@@ -313,6 +313,8 @@ export const russianTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "Перейти в режим исходного кода",
   "toolbar.switchToRender": "Перейти в режим отображения",
   "toolbar.settings": "Настройки",
+  "status.characterCount": "Симв. {count}",
+  "status.selectedCharacterCount": "Выд. {count}",
   "status.lineColumn": "Стр {line}, стлб {column}",
   "status.largeFileRaw": "Большой файл · Простой текст",
   "status.largeFileRawHint": "Для безопасного редактирования ресурсоёмкий рендеринг пропущен.",

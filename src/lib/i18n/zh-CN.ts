@@ -313,6 +313,8 @@ export const simplifiedChineseTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "切换到原文模式",
   "toolbar.switchToRender": "切换到渲染模式",
   "toolbar.settings": "设置",
+  "status.characterCount": "{count} 字符",
+  "status.selectedCharacterCount": "已选 {count} 字符",
   "status.lineColumn": "行 {line}，列 {column}",
   "status.largeFileRaw": "大文件 · 纯文本",
   "status.largeFileRawHint": "为确保编辑安全，已跳过资源密集型渲染。",

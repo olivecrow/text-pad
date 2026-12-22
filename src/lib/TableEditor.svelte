@@ -55,6 +55,7 @@
     cellPreview?: Snippet<[number, number]>;
     ondocumentchange: (document: T, options?: TableDocumentChangeOptions) => void;
     oncellselection?: (selection: TableCellSelection) => void;
+    oncellblur?: () => void;
     oncellnavigation?: (event: KeyboardEvent, selection: TableCellSelection, input: HTMLTextAreaElement) => boolean;
     onleave?: (direction: -1 | 1) => void;
     onhistoryinput?: (direction: 'undo' | 'redo') => void;
@@ -76,6 +77,7 @@
     cellPreview,
     ondocumentchange,
     oncellselection,
+    oncellblur,
     oncellnavigation,
     onleave,
     onhistoryinput,
@@ -1285,7 +1287,7 @@
       : t('table.cell', { row: rowIndex + 1, column: getColumnName(columnIndex) })}
     spellcheck="false"
     onfocus={(event) => { focusedCell = `${rowIndex}:${columnIndex}`; selectCell(rowIndex, columnIndex); reportCellSelection(event, rowIndex, columnIndex); }}
-    onblur={() => { focusedCell = null; handleCellComposition(false); }}
+    onblur={() => { focusedCell = null; handleCellComposition(false); oncellblur?.(); }}
     onpointerdown={(event) => {
       selectCell(rowIndex, columnIndex);
       if (previewing) {
@@ -1295,6 +1297,8 @@
         target.select();
       }
     }}
+    onclick={(event) => reportCellSelection(event, rowIndex, columnIndex)}
+    onkeyup={(event) => reportCellSelection(event, rowIndex, columnIndex)}
     onselect={(event) => reportCellSelection(event, rowIndex, columnIndex)}
     onbeforeinput={(event) => handleCellBeforeInput(event, rowIndex, columnIndex)}
     oninput={(event) => handleCellInput(event, rowIndex, columnIndex)}

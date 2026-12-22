@@ -313,6 +313,8 @@ export const brazilianPortugueseTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "Alternar para modo de origem",
   "toolbar.switchToRender": "Alternar para modo de renderização",
   "toolbar.settings": "Configurações",
+  "status.characterCount": "Car. {count}",
+  "status.selectedCharacterCount": "Sel. {count}",
   "status.lineColumn": "Lin {line}, Col {column}",
   "status.largeFileRaw": "Arquivo grande · Texto simples",
   "status.largeFileRawHint": "A renderização que exige muitos recursos foi ignorada para manter a edição segura.",

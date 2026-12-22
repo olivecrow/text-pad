@@ -281,6 +281,7 @@ try {
   const editorScrollExtent = await server.ssrLoadModule('/src/lib/editor-scroll-extent.ts');
   const renderViewport = await server.ssrLoadModule('/src/lib/render-viewport-controller.ts');
   const boundedCollections = await server.ssrLoadModule('/src/lib/bounded-collections.ts');
+  const documentStats = await server.ssrLoadModule('/src/lib/document-stats.ts');
   const editorUndo = await server.ssrLoadModule('/src/lib/editor-undo.ts');
   const multiCaret = await server.ssrLoadModule('/src/lib/multi-caret.ts');
   const multiBefore = multiCaret.multiCaretSnapshot('abc\r\ndef', {
@@ -2288,6 +2289,10 @@ try {
   lru.set('c', 3);
   assert.equal(lru.get('b'), undefined);
   assert.equal(lru.size, 2);
+  assert.equal(lru.delete('a'), true);
+  assert.equal(lru.delete('missing'), false);
+  assert.equal(lru.get('a'), undefined);
+  assert.equal(lru.size, 1);
   const recent = new boundedCollections.BoundedRecentSet(2);
   recent.add('a');
   recent.add('b');
@@ -2336,6 +2341,107 @@ try {
   fakeWorkers[1].onmessage({ data: { requestId: 2, diagnostic: null, durationMs: 1 } });
   assert.equal((await secondDiagnostic).requestId, 2);
   assert.equal(fakeWorkers[1].terminated, true);
+
+  assert.equal(documentStats.countDocumentCharacters(''), 0);
+  assert.equal(documentStats.countDocumentCharacters('hello world\t!'), 13);
+  assert.equal(documentStats.countDocumentCharacters('안녕\n하세요'), 5);
+  assert.equal(documentStats.countDocumentCharacters('안녕\r\n하세요'), 5);
+  assert.equal(documentStats.countDocumentCharacters('안녕\r하세요'), 5);
+  assert.equal(documentStats.countDocumentCharacters('😀'), 1);
+  assert.equal(documentStats.countDocumentCharacters('a😀b'), 3);
+  assert.equal(documentStats.countDocumentCharacters('\uD83D'), 1);
+  assert.equal(documentStats.countDocumentCharacters('\uDE00'), 1);
+
+  const charCache = new documentStats.DocumentCharacterCountCache();
+  assert.equal(charCache.get('tab-1', 'hello'), 5);
+  assert.equal(charCache.inspectedCharacters, 5);
+  assert.equal(charCache.get('tab-1', 'hello'), 5);
+  assert.equal(charCache.inspectedCharacters, 0);
+
+  const editCases = [
+    ['hello', 'hello world'],
+    ['hello world', 'hello\r\nworld'],
+    ['hello\r\nworld', 'hello world'],
+    ['a😀b', 'a😀XYb'],
+    ['a😀b', 'ab'],
+    ['a😀b', 'a\uD83Db'],
+    ['a\uD83Db', 'a😀b'],
+    ['a\uD83DX\uDE00b', 'a😀b'],
+    ['\uD83D\uDE00', '\uD83D'],
+    ['\uD83D', '😀']
+  ];
+  for (const [index, [beforeText, afterText]] of editCases.entries()) {
+    const tabId = `edit-${index}`;
+    assert.equal(charCache.get(tabId, beforeText), documentStats.countDocumentCharacters(beforeText));
+    const change = textChanges.getTextChange(beforeText, afterText);
+    const updatedCount = charCache.applyChange(tabId, beforeText, afterText, change);
+    assert.equal(updatedCount, documentStats.countDocumentCharacters(afterText));
+    assert.equal(charCache.get(tabId, afterText), updatedCount);
+    assert.equal(charCache.inspectedCharacters, 0);
+  }
+
+  assert.equal(charCache.get('tab-a', 'alpha\nbeta'), 9);
+  assert.equal(charCache.get('tab-b', '123456'), 6);
+  assert.equal(charCache.get('tab-a', 'alpha\nbeta'), 9);
+  assert.equal(charCache.inspectedCharacters, 0);
+  charCache.deleteTab('tab-a');
+  assert.equal(charCache.get('tab-a', 'alpha\nbeta'), 9);
+  assert.equal(charCache.inspectedCharacters, 10);
+
+  assert.equal(charCache.applyChange('tab-fallback', 'stale', 'fresh text', null), 10);
+  assert.equal(charCache.inspectedCharacters, 10);
+  assert.equal(charCache.applyChange('tab-skip', 'unknown', 'unknown!', { rangeStart: 7, beforeText: '', afterText: '!' }), 8);
+  assert.equal(charCache.inspectedCharacters, 8);
+
+  const largeDoc = 'a'.repeat(1_000_000);
+  assert.equal(charCache.get('large-tab', largeDoc), 1_000_000);
+  const largeEdited = `${largeDoc.slice(0, 500_000)}X${largeDoc.slice(500_000)}`;
+  const largeChange = { rangeStart: 500_000, beforeText: '', afterText: 'X' };
+  const largeUpdated = charCache.applyChange('large-tab', largeDoc, largeEdited, largeChange);
+  assert.equal(largeUpdated, 1_000_001);
+  assert.ok(charCache.inspectedCharacters <= 3, `expected <= 3 inspected chars, got ${charCache.inspectedCharacters}`);
+  assert.equal(charCache.get('large-tab', largeEdited), 1_000_001);
+  assert.equal(charCache.inspectedCharacters, 0);
+
+  const selectionCache = new documentStats.DocumentSelectionCharacterCountCache();
+  assert.equal(selectionCache.getSingleRange(largeDoc, 5, 5, 1_000_000), 0);
+  assert.equal(selectionCache.inspectedCharacters, 0);
+  assert.equal(selectionCache.getSingleRange(largeDoc, 0, largeDoc.length, 1_000_000), 1_000_000);
+  assert.equal(selectionCache.inspectedCharacters, 0);
+  assert.equal(selectionCache.getSingleRange(largeDoc, 100_000, 600_000, 1_000_000), 500_000);
+  assert.equal(selectionCache.getSingleRange(largeDoc, 100_000, 600_000, 1_000_000), 500_000);
+  assert.equal(selectionCache.inspectedCharacters, 0);
+  assert.equal(selectionCache.getSingleRange(largeDoc, 100_000, 600_001, 1_000_000), 500_001);
+  assert.equal(selectionCache.inspectedCharacters, 1);
+  assert.equal(selectionCache.getSingleRange(largeDoc, 100_002, 600_001, 1_000_000), 499_999);
+  assert.equal(selectionCache.inspectedCharacters, 2);
+
+  const freshSelectionCache = new documentStats.DocumentSelectionCharacterCountCache();
+  assert.equal(freshSelectionCache.getSingleRange(largeDoc, 0, 999_999, 1_000_000), 999_999);
+  assert.equal(freshSelectionCache.inspectedCharacters, 1);
+
+  const emojiDoc = 'a😀b\r\nc😀d';
+  const emojiTotal = documentStats.countDocumentCharacters(emojiDoc);
+  assert.equal(emojiTotal, 6);
+  const emojiSelectionCache = new documentStats.DocumentSelectionCharacterCountCache();
+  for (let start = 0; start <= emojiDoc.length; start += 1) {
+    for (let end = start; end <= emojiDoc.length; end += 1) {
+      const actual = emojiSelectionCache.getSingleRange(emojiDoc, start, end, emojiTotal);
+      assert.equal(actual, documentStats.countDocumentCharacters(emojiDoc, start, end));
+    }
+  }
+  assert.equal(emojiSelectionCache.getSingleRange('😀😀', 0, 2, 2), 1);
+  assert.equal(emojiSelectionCache.getSingleRange('😀😀', 1, 3, 2), 2);
+  assert.equal(emojiSelectionCache.getSingleRange('😀😀', 2, 4, 2), 1);
+
+  assert.deepEqual(
+    documentStats.countMultiCaretSelectedCharacters('abcd\nefgh', [{ anchor: 1, head: 1 }, { anchor: 6, head: 6 }], 8),
+    { hasSelection: false, count: 0, inspectedCharacters: 0 }
+  );
+  assert.deepEqual(
+    documentStats.countMultiCaretSelectedCharacters('a😀\r\nb😀', [{ anchor: 0, head: 3 }, { anchor: 8, head: 6 }], 5),
+    { hasSelection: true, count: 3, inspectedCharacters: 5 }
+  );
 
   console.log(
     `Validated render core: CRLF offsets, logarithmic hit testing (${rectCalls} reads), `

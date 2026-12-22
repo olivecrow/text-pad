@@ -313,6 +313,8 @@ export const koreanTranslations: Record<TranslationKey, string> = {
   "toolbar.switchToSource": "원문 모드로 전환",
   "toolbar.switchToRender": "렌더 모드로 전환",
   "toolbar.settings": "설정",
+  "status.characterCount": "총 {count}자",
+  "status.selectedCharacterCount": "선택 {count}자",
   "status.lineColumn": "행 {line}, 열 {column}",
   "status.largeFileRaw": "큰 파일 · 원문 표시",
   "status.largeFileRawHint": "안전한 편집을 위해 고비용 렌더링을 생략했습니다.",

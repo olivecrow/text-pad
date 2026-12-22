@@ -323,6 +323,8 @@ export const englishTranslations = {
   'toolbar.switchToRender': 'Switch to render mode',
   'toolbar.settings': 'Settings',
 
+  'status.characterCount': 'Chars {count}',
+  'status.selectedCharacterCount': 'Selected {count}',
   'status.lineColumn': 'Ln {line}, Col {column}',
   'status.largeFileRaw': 'Large file · Plain text',
   'status.largeFileRawHint': 'Resource-intensive rendering was skipped to keep editing safe.',

@@ -17,6 +17,7 @@
 - `src/lib/key-value-wrapping.ts`: 키·구분자 토큰에서 값 시작점을 찾고 실제 렌더 폭을 측정해 후속 표시 줄을 정렬한다. 공유 크기 관찰자로 창 폭 변경을 반영하며 원문 문자를 추가하지 않는다.
 - `src/lib/text-offset-index.ts`: 원문 줄 시작과 CRLF 위치 인덱스, 원문과 `textarea` 선택 위치의 이진 탐색 변환.
 - `src/lib/text-change.ts`, `src/lib/editor-input.ts`: 한 번 계산한 국소 변경 범위와 원문·`textarea` 위치 인덱스를 입력, 실행 취소, 렌더 캐시가 함께 쓰게 하는 편집 입력 모듈.
+- `src/lib/document-stats.ts`: 줄바꿈을 제외하고 서로게이트 쌍을 1글자로 세는 원문 총 글자 수·단일/다중 선택 글자 수 계산과, 국소 편집·선택 끝점 이동 시 변경 범위만 재계산하는 캐시.
 - `src/lib/editor-command-pipeline.ts`: 키 입력 명령의 고유 식별자와 명시적 우선순위를 검증하고 첫 적용 명령만 실행하는 공통 파이프라인.
 - `src/lib/multi-caret.ts`: 다중 선택 정규화, 겹침 병합, 동시 원문 교체, 문자 단위 이동과 붙여넣기 배분 계산.
 - `src/lib/multi-caret-controller.ts`: 원문·렌더 모드 공통의 다중 캐럿 키 입력, 휠 버튼 사각 선택, 클립보드 편집과 조합 입력 수명. 페이지가 제공하는 좌표·서식 경계·단일 편집 기록 계약을 사용한다.

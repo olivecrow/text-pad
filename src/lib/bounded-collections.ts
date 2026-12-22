@@ -28,6 +28,10 @@ export class BoundedLruCache<Key, Value> {
   clear() {
     this.values.clear();
   }
+
+  delete(key: Key): boolean {
+    return this.values.delete(key);
+  }
 }
 
 export class BoundedRecentSet<Value> {

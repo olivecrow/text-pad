@@ -173,6 +173,12 @@
     getMarkdownHeadingSpaceEdit
   } from "$lib/markdown-heading-edit";
   import { findOpenFileTab } from "$lib/file-tabs";
+  import {
+    countDocumentCharacters,
+    countMultiCaretSelectedCharacters,
+    DocumentCharacterCountCache,
+    DocumentSelectionCharacterCountCache
+  } from "$lib/document-stats";
   import { BoundedLruCache, BoundedRecentSet } from "$lib/bounded-collections";
   import {
     canInsertAutoPairAt,
@@ -522,6 +528,9 @@
   let selectedDocumentFormatId = $derived(activeTab?.selectedDocumentFormatId ?? null);
   let textOffsetIndex = $state.raw<TextOffsetIndex>(createTextOffsetIndex(initialTab.fileContent));
   let latestContentChange = $state.raw<TextChange | null>(null);
+  const characterCountCache = new DocumentCharacterCountCache();
+  const selectionCharacterCountCache = new DocumentSelectionCharacterCountCache();
+  let delimitedTableSelectionCount = $state<number | null>(null);
   let fileEncoding = $derived<TextEncoding>(activeTab?.encoding ?? 'utf8');
   let isDirty = $derived(activeTab?.isDirty ?? false);
   let isNewDocumentFormatPickerOpen = $state(false);
@@ -1094,6 +1103,8 @@
     setLastEditorSnapshot(getTabSnapshot(nextTab));
     latestContentChange = null;
     textOffsetIndex = createTextOffsetIndex(nextTab.fileContent);
+    delimitedTableSelectionCount = null;
+    selectionCharacterCountCache.clear();
     isNewDocumentFormatPickerOpen = false;
     enforceUndoWindowBudget();
     errorMsg = null;
@@ -1443,6 +1454,7 @@
     if (shouldReplaceBlank) {
       undoWindowBudget.remove(tabs[0].id);
       undoHistories.delete(tabs[0].id);
+      characterCountCache.deleteTab(tabs[0].id);
       replaceSessionTabs([receivedTab], receivedTab.id);
     } else {
       replaceSessionTabs(insertTabItem(tabs, receivedTab, delivery.dropIndex));
@@ -1837,6 +1849,7 @@
     if (tabs.length === 1) {
       undoWindowBudget.remove(tabId);
       undoHistories.delete(tabId);
+      characterCountCache.deleteTab(tabId);
       const blankTab = createEditorTab();
       resetUndoHistoryForTab(blankTab);
       replaceSessionTabs([blankTab], blankTab.id);
@@ -1847,6 +1860,7 @@
     const nextTabs = tabs.filter((tab) => tab.id !== tabId);
     undoWindowBudget.remove(tabId);
     undoHistories.delete(tabId);
+    characterCountCache.deleteTab(tabId);
 
     if (activeTabId === tabId) {
       const nextIndex = Math.min(closingIndex, nextTabs.length - 1);
@@ -2393,7 +2407,9 @@
       : []
   );
   let lineCount = $derived(lineStartOffsets.length);
-  let charCount = $derived(fileContent.length);
+  let charCount = $derived(characterCountCache.get(activeTabId, fileContent));
+  let characterCountFormatter = $derived(new Intl.NumberFormat(locale));
+  let formattedCharCount = $derived(characterCountFormatter.format(charCount));
   let textareaDisplayContent = $derived(textOffsetIndex.textareaValue);
   let editorViewportWidth = $state<number>(500);
   let liveEditorViewportWidth = $state<number>(500);
@@ -2635,6 +2651,31 @@
   );
   let shouldShowDelimitedTableEditor = $derived(
     isRenderMode && isActiveDocumentRenderEnabled && activeDelimitedTableDocument !== null
+  );
+  let activeSelectionStart = $derived(activeTab?.selectionStart ?? 0);
+  let activeSelectionEnd = $derived(activeTab?.selectionEnd ?? 0);
+  let selectedCharCount = $derived.by<number | null>(() => {
+    if (shouldShowDelimitedTableEditor) {
+      selectionCharacterCountCache.clear();
+      return delimitedTableSelectionCount;
+    }
+    if (multiCaret) {
+      selectionCharacterCountCache.clear();
+      const result = countMultiCaretSelectedCharacters(fileContent, multiCaret.ranges, charCount);
+      return result.hasSelection ? result.count : null;
+    }
+    const start = Math.max(0, Math.min(activeSelectionStart, activeSelectionEnd, fileContent.length));
+    const end = Math.max(start, Math.min(Math.max(activeSelectionStart, activeSelectionEnd), fileContent.length));
+    if (start === end) {
+      selectionCharacterCountCache.clear();
+      return null;
+    }
+    return selectionCharacterCountCache.getSingleRange(fileContent, start, end, charCount);
+  });
+  let statusCharacterCountText = $derived(
+    selectedCharCount !== null
+      ? t('status.selectedCharacterCount', { count: characterCountFormatter.format(selectedCharCount) })
+      : t('status.characterCount', { count: formattedCharCount })
   );
   let shouldShowDocumentSyntaxStatus = $derived(activeDocumentFormat.validatesSyntax && isActiveDocumentRenderEnabled);
   let documentDiagnostic = $state<DocumentDiagnostic | null>(null);
@@ -4248,13 +4289,15 @@
     suppliedChange?: TextChange | null,
     suppliedOffsetIndex?: TextOffsetIndex
   ) {
+    const previousContent = fileContent;
     multiCaret = cloneMultiCaret(snapshot.multiCaret) ?? null;
     const contentChange = suppliedChange === undefined
-      ? getTextChange(fileContent, snapshot.content)
+      ? getTextChange(previousContent, snapshot.content)
       : suppliedChange;
     latestContentChange = contentChange;
     textOffsetIndex = suppliedOffsetIndex
       ?? (contentChange ? createTextOffsetIndex(snapshot.content) : getTextOffsetIndex(snapshot.content));
+    characterCountCache.applyChange(activeTabId, previousContent, snapshot.content, contentChange);
     if (snapshot.content.length > 0) isNewDocumentFormatPickerOpen = false;
     const nextFileName = filePath
       ? fileName
@@ -7311,8 +7354,10 @@
     const activationGeneration = editorActivationGeneration;
     const beforeContent = fileContent;
     const nextContent = `${beforeContent.slice(0, start)}${nextValue}${beforeContent.slice(end)}`;
-    latestContentChange = getTextChange(beforeContent, nextContent);
+    const contentChange = getTextChange(beforeContent, nextContent);
+    latestContentChange = contentChange;
     textOffsetIndex = createTextOffsetIndex(nextContent);
+    characterCountCache.applyChange(activeTabId, beforeContent, nextContent, contentChange);
     inlineColorPickerValue = nextValue;
     pendingInlineColorReplacement = { start, end: start + nextValue.length };
     const nextFileName = filePath ? fileName : getFirstLineTitle(nextContent);
@@ -7662,6 +7707,7 @@
   function toggleRenderMode() {
     multiCaretController.reset();
     multiCaret = null;
+    delimitedTableSelectionCount = null;
     isRenderMode = !isRenderMode;
     editorCursorStyle = 'text';
     hideSteadyEditorCaret();
@@ -8075,6 +8121,15 @@
             animateReorder={delimitedTableAnimateReorder}
             reorderDurationMs={delimitedTableReorderDurationMs}
             ondocumentchange={commitDelimitedTableEdit}
+            oncellselection={(selection) => {
+              const cellText = activeDelimitedTableDocument?.rows[selection.row]?.[selection.column] ?? '';
+              delimitedTableSelectionCount = selection.start !== selection.end
+                ? countDocumentCharacters(cellText, selection.start, selection.end)
+                : null;
+            }}
+            oncellblur={() => {
+              delimitedTableSelectionCount = null;
+            }}
             onhistoryinput={(direction) => direction === 'undo' ? performUndo() : performRedo()}
             onundogroupend={closeActiveUndoGroup}
             onhighlightheaderchange={(enabled) => delimitedTableHighlightHeader = enabled}
@@ -8374,7 +8429,8 @@
             {/if}
           </span>
         {/if}
-        <span class="status-item">{t('status.lineColumn', { line: cursorLine, column: cursorCol })}</span>
+        <span class="status-item" data-testid="status-character-count">{statusCharacterCountText}</span>
+        <span class="status-item" data-testid="status-line-column">{t('status.lineColumn', { line: cursorLine, column: cursorCol })}</span>
         <span class="status-item">100%</span>
         <span class="status-item">{getLineEndingLabel(fileContent)}</span>
         <span class="status-item">{getTextEncodingLabel(fileEncoding)}</span>
@@ -9752,7 +9808,9 @@
   .status-left {
     display: flex;
     align-items: center;
-    max-width: 50%;
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-inline-end: 0.5rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -9760,6 +9818,9 @@
 
   .file-path {
     padding-left: 0.25rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .status-message {
@@ -9778,16 +9839,18 @@
   .status-right {
     display: flex;
     align-items: center;
+    flex-shrink: 0;
     height: 100%;
   }
 
   .status-item {
     padding: 0 12px;
-    border-left: 1px solid var(--border-color);
+    border-inline-start: 1px solid var(--border-color);
     display: flex;
     align-items: center;
     height: 100%;
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .status-item.status-error {
@@ -9796,6 +9859,6 @@
   }
 
   .status-item:first-child {
-    border-left: none;
+    border-inline-start: none;
   }
 </style>
